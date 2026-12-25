@@ -46,7 +46,7 @@ class VerificationPipeline:
         *,
         is_critical_asset: bool | None = None,
         alias_to_real: dict[str, str] | None = None,
-        alert_metadata: dict[str, Any] | None = None,
+        alert_metadata: dict[str, Any] | list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         """Run L1 -> L2-Rules / Sigma-Lite -> L2-LLM with strict rule priority."""
         if alias_to_real:
@@ -58,6 +58,7 @@ class VerificationPipeline:
             seen_log_ids,
             attack_map=self.attack_map,
         )
+        quote_match_mode = l1.get("quote_match_mode")
         if l1["L1"] == "fail":
             return {
                 "L1": "fail",
@@ -65,6 +66,7 @@ class VerificationPipeline:
                 "method": "l1_structure",
                 "reason": l1["reason"],
                 "actual_values": l1["actual_values"],
+                "quote_match_mode": quote_match_mode,
                 "cache_hit": False,
                 "votes": None,
                 "needs_analyst": False,
@@ -86,13 +88,14 @@ class VerificationPipeline:
                 "method": "l2_rules",
                 "reason": l2r["reason"],
                 "actual_values": l2r["actual_values"],
+                "quote_match_mode": quote_match_mode,
                 "cache_hit": False,
                 "votes": None,
                 "needs_analyst": False,
                 "tokens_used": 0,
             }
 
-        # Phase 7 C.1: 0-token Sigma-Lite Pre-Verifier for technique claims before L2-LLM
+        # Phase 7 C.1 / Phase 08 F-01: 0-token Sigma-Lite Pre-Verifier with Scoped Alert-Evidence Binding
         if validated_claim.subtype == "technique":
             sigma_res = verify_technique_sigma_lite(
                 validated_claim,
@@ -106,6 +109,7 @@ class VerificationPipeline:
                     "method": "l2_sigma_lite",
                     "reason": sigma_res["reason"],
                     "actual_values": sigma_res["actual_values"],
+                    "quote_match_mode": quote_match_mode,
                     "cache_hit": False,
                     "votes": None,
                     "needs_analyst": False,
@@ -132,6 +136,7 @@ class VerificationPipeline:
                 "method": "l2_llm",
                 "reason": l2l["reason"],
                 "actual_values": l2l["actual_values"],
+                "quote_match_mode": quote_match_mode,
                 "cache_hit": l2l["cache_hit"],
                 "votes": l2l["votes"],
                 "vote_count": l2l["vote_count"],

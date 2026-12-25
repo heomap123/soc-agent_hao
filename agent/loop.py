@@ -32,6 +32,7 @@ from tools.sandbox import (
     resolve_log_id_aliases,
 )
 from triage.report import generate_triage_report
+from verify.l2_rules import build_alert_metadata
 from verify.pipeline import VerificationPipeline
 from verify.repair import (
     REPAIRABLE_LABELS,
@@ -749,13 +750,14 @@ def run_paired_cf3_cf4(
     )
 
     # ---------------- CF4 BRANCH (L1/L2 Verification + Single-Pass Repair) ----------------
+    alert_metadata = build_alert_metadata(alerts)
     repair_manager = RepairManager(extra_tool_rounds=cfg.max_repair_rounds)
     initial_results: list[tuple[Claim, dict[str, Any]]] = []
     rejected_claims: list[Claim] = []
     repair_messages: list[RepairMessage] = []
 
     for claim in round1_claims:
-        ver = v_pipe.verify_claim(claim, seen_log_ids)
+        ver = v_pipe.verify_claim(claim, seen_log_ids, alert_metadata=alert_metadata)
         initial_results.append((claim, ver))
         if ver["label"] in REPAIRABLE_LABELS:
             msg = repair_manager.request_repair(
@@ -817,7 +819,7 @@ def run_paired_cf3_cf4(
             continue
 
         # Mandatory L1 + L2 re-verification of revised claim
-        reverified = v_pipe.verify_claim(revised, seen_log_ids)
+        reverified = v_pipe.verify_claim(revised, seen_log_ids, alert_metadata=alert_metadata)
         still_failed = reverified["label"] in REPAIRABLE_LABELS
         ver_final = {**reverified, "withdrawn": still_failed}
         attached = revised.model_copy(update={"verification": ver_final})
@@ -845,6 +847,8 @@ def run_paired_cf3_cf4(
         verify_enabled=True,
         verification_pipeline=v_pipe,
         seen_log_ids=seen_log_ids,
+        alert_metadata=alert_metadata,
+        alias_to_real=tool_registry.sandbox.alias_to_real,
         settings=cfg,
     )
 

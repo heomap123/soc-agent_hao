@@ -275,7 +275,7 @@ class AlertReader:
         timestamp_utc: datetime,
         entities: dict[str, Any],
     ) -> dict[str, Any]:
-        terms = threshold_result.get("terms", []) or []
+        raw_terms = threshold_result.get("terms") or []
         start_utc = timestamp_utc - timedelta(minutes=self.lookback_minutes)
         end_utc = timestamp_utc + timedelta(seconds=self.delta_clock_seconds)
 
@@ -291,20 +291,33 @@ class AlertReader:
         ]
 
         parsed_terms: list[dict[str, Any]] = []
-        for item in terms:
-            if not isinstance(item, dict):
-                continue
-            field = str(item.get("field", "")).strip()
-            value = item.get("value")
+        threshold_terms: dict[str, Any] = {}
+
+        if isinstance(raw_terms, dict):
+            term_pairs = [(str(k).strip(), v) for k, v in raw_terms.items()]
+        elif isinstance(raw_terms, list):
+            term_pairs = [
+                (str(item.get("field", "")).strip(), item.get("value"))
+                for item in raw_terms
+                if isinstance(item, dict)
+            ]
+        else:
+            term_pairs = []
+
+        for field, value in term_pairs:
             if field and value is not None:
-                parsed_terms.append({"field": field, "value": value})
-                filters.append({"term": {field: value}})
+                scalar_val = _first_scalar(value)
+                if scalar_val is None:
+                    continue
+                parsed_terms.append({"field": field, "value": scalar_val})
+                threshold_terms[field] = scalar_val
+                filters.append({"term": {field: scalar_val}})
                 if field == "host.name":
-                    entities.setdefault("host", normalize_host_name(str(value)))
+                    entities.setdefault("host", normalize_host_name(str(scalar_val)))
                 elif field == "user.name":
-                    entities.setdefault("user", normalize_user_name(str(value)))
+                    entities.setdefault("user", normalize_user_name(str(scalar_val)))
                 elif field == "source.ip":
-                    entities.setdefault("source_ip", str(value))
+                    entities.setdefault("source_ip", str(scalar_val))
 
         # Query winlogbeat/filebeat/nftables with all terms first; if nftables lacks user.name,
         # also backfill network logs matching source.ip so R8 collects both auth and firewall logs.
@@ -338,10 +351,20 @@ class AlertReader:
             ]
             _collect(net_filters, "filebeat-*,nftables-*")
 
+        raw_count = threshold_result.get("count")
+        if not isinstance(raw_count, int) or isinstance(raw_count, bool):
+            raw_count = threshold_result.get("cardinality")
+        if isinstance(raw_count, int) and not isinstance(raw_count, bool):
+            threshold_count: int | None = raw_count
+        else:
+            threshold_count = len(refs) if refs else None
+
         return {
             "method": "threshold_backfill",
             "lookback_minutes": self.lookback_minutes,
             "terms": parsed_terms,
+            "threshold_count": threshold_count,
+            "threshold_terms": threshold_terms,
             "refs": refs,
             "log_ids": [r["log_id"] for r in refs],
         }

@@ -8,7 +8,7 @@ from typing import Any
 from collectors.alert_reader import normalize_host_name, normalize_user_name
 from collectors.es_client import get_nested_field
 from config.loader import Settings, load_settings
-from config.schemas import Claim
+from config.schemas import Claim, NormalizedAlert
 from graph.enrich import IP_TO_HOST
 
 STRUCTURED_SUBTYPES: frozenset[str] = frozenset(
@@ -430,12 +430,72 @@ def _image_basename(path_val: Any) -> str:
     return text.replace("/", "\\").rsplit("\\", 1)[-1]
 
 
+def _normalize_threshold_terms(raw_terms: Any) -> dict[str, Any]:
+    """Normalize threshold terms from either Elastic 8.x list[{field, value}] or dict format."""
+    terms: dict[str, Any] = {}
+    if isinstance(raw_terms, dict):
+        for k, v in raw_terms.items():
+            key = str(k).strip()
+            if key and v is not None:
+                terms[key] = v
+    elif isinstance(raw_terms, list):
+        for item in raw_terms:
+            if not isinstance(item, dict):
+                continue
+            key = str(item.get("field", "")).strip()
+            val = item.get("value")
+            if key and val is not None:
+                terms[key] = val
+    return terms
+
+
+def build_alert_metadata(
+    alerts: NormalizedAlert | list[NormalizedAlert] | None,
+) -> list[dict[str, Any]]:
+    """Build canonical, immutable alert_metadata summary list for VerificationPipeline & Sigma-Lite."""
+    if alerts is None:
+        return []
+    alerts_list = [alerts] if isinstance(alerts, NormalizedAlert) else list(alerts)
+    summary: list[dict[str, Any]] = []
+    for alert in alerts_list:
+        ev_res = alert.evidence_resolution if isinstance(alert.evidence_resolution, dict) else {}
+        log_ids = ev_res.get("log_ids") if isinstance(ev_res.get("log_ids"), list) else []
+        backfill_count = len(log_ids)
+
+        raw_tcount = ev_res.get("threshold_count")
+        if isinstance(raw_tcount, int) and not isinstance(raw_tcount, bool):
+            threshold_count: int | None = raw_tcount
+        elif alert.rule_type == "threshold" and backfill_count > 0:
+            threshold_count = backfill_count
+        else:
+            threshold_count = None
+
+        raw_terms = ev_res.get("threshold_terms")
+        if not raw_terms:
+            raw_terms = ev_res.get("terms")
+        threshold_terms = _normalize_threshold_terms(raw_terms)
+
+        summary.append(
+            {
+                "alert_id": alert.alert_id,
+                "rule_type": alert.rule_type,
+                "rule_name": alert.rule_name,
+                "threshold_count": threshold_count,
+                "threshold_terms": threshold_terms,
+                "backfill_log_count": backfill_count,
+            }
+        )
+    return summary
+
+
 def _extract_alert_threshold_count(alert_metadata: dict[str, Any] | None) -> int:
-    """Extract matched event count from optional alert metadata (e.g. R8 threshold_result)."""
+    """Extract matched event count from a single alert metadata entry (e.g. R8 threshold_result)."""
     if not isinstance(alert_metadata, dict):
         return 0
 
     candidates: list[Any] = [
+        alert_metadata.get("threshold_count"),
+        alert_metadata.get("backfill_log_count"),
         alert_metadata.get("event_count"),
         alert_metadata.get("count"),
         alert_metadata.get("matched_events"),
@@ -444,7 +504,7 @@ def _extract_alert_threshold_count(alert_metadata: dict[str, Any] | None) -> int
     tr = alert_metadata.get("threshold_result")
     if isinstance(tr, dict):
         candidates.extend([tr.get("count"), tr.get("cardinality"), tr.get("value")])
-    elif isinstance(tr, int):
+    elif isinstance(tr, int) and not isinstance(tr, bool):
         candidates.append(tr)
 
     best = 0
@@ -456,17 +516,117 @@ def _extract_alert_threshold_count(alert_metadata: dict[str, Any] | None) -> int
 
     ev_res = alert_metadata.get("evidence_resolution")
     if isinstance(ev_res, dict):
+        raw_tc = ev_res.get("threshold_count")
+        if isinstance(raw_tc, int) and not isinstance(raw_tc, bool) and raw_tc > best:
+            best = raw_tc
         lids = ev_res.get("log_ids")
         if isinstance(lids, list) and len(lids) > best:
             best = len(lids)
     return best
 
 
+def _extract_entry_terms(entry: dict[str, Any]) -> dict[str, Any]:
+    for candidate in (
+        entry.get("threshold_terms"),
+        entry.get("terms"),
+        (entry.get("threshold_result") or {}).get("terms")
+        if isinstance(entry.get("threshold_result"), dict)
+        else None,
+        get_nested_field(entry, "kibana.alert.threshold_result.terms"),
+        (entry.get("evidence_resolution") or {}).get("threshold_terms")
+        if isinstance(entry.get("evidence_resolution"), dict)
+        else None,
+        (entry.get("evidence_resolution") or {}).get("terms")
+        if isinstance(entry.get("evidence_resolution"), dict)
+        else None,
+    ):
+        normalized = _normalize_threshold_terms(candidate)
+        if normalized:
+            return normalized
+    return {}
+
+
+def _match_scoped_threshold_alert(
+    alert_metadata: dict[str, Any] | list[dict[str, Any]] | None,
+    auth_fail_records: list[dict[str, str]],
+) -> tuple[int, str, str | None] | None:
+    """Scoped Alert-Evidence Binding for T1110: returns (count, matched_ip, alert_id) or None."""
+    if not alert_metadata or not auth_fail_records:
+        return None
+
+    # List form (canonical build_alert_metadata output): enforce strict scoped entity binding
+    if isinstance(alert_metadata, list):
+        for entry in alert_metadata:
+            if not isinstance(entry, dict):
+                continue
+            if str(entry.get("rule_type") or "").strip().lower() != "threshold":
+                continue
+            t_count = _extract_alert_threshold_count(entry)
+            if t_count < 5:
+                continue
+            terms = _extract_entry_terms(entry)
+            term_ip = normalize_ip(terms["source.ip"]) if terms.get("source.ip") else ""
+            if not term_ip:
+                continue
+            term_user = (
+                normalize_user_name(str(terms["user.name"])) if terms.get("user.name") else ""
+            )
+            term_host = (
+                normalize_host_name(str(terms["host.name"])) if terms.get("host.name") else ""
+            )
+
+            for rec in auth_fail_records:
+                if rec["source_ip"] != term_ip:
+                    continue
+                if term_user and rec["user_name"] and rec["user_name"] != term_user:
+                    continue
+                if term_host and rec["host_name"] and rec["host_name"] != term_host:
+                    continue
+                return t_count, term_ip, str(entry.get("alert_id") or "") or None
+        return None
+
+    # Single dict form: enforce scoped binding whenever rule_type or terms are present;
+    # retain backward compatibility for minimal legacy dict {"threshold_result": {"count": 45}}.
+    if isinstance(alert_metadata, dict):
+        rule_type = str(alert_metadata.get("rule_type") or "").strip().lower()
+        if rule_type and rule_type != "threshold":
+            return None
+        t_count = _extract_alert_threshold_count(alert_metadata)
+        if t_count < 5:
+            return None
+        terms = _extract_entry_terms(alert_metadata)
+        if terms:
+            term_ip = normalize_ip(terms["source.ip"]) if terms.get("source.ip") else ""
+            term_user = (
+                normalize_user_name(str(terms["user.name"])) if terms.get("user.name") else ""
+            )
+            term_host = (
+                normalize_host_name(str(terms["host.name"])) if terms.get("host.name") else ""
+            )
+            for rec in auth_fail_records:
+                if term_ip and rec["source_ip"] != term_ip:
+                    continue
+                if term_user and rec["user_name"] and rec["user_name"] != term_user:
+                    continue
+                if term_host and rec["host_name"] and rec["host_name"] != term_host:
+                    continue
+                matched_ip = term_ip or rec["source_ip"]
+                if matched_ip:
+                    return t_count, matched_ip, str(alert_metadata.get("alert_id") or "") or None
+            return None
+
+        ips = sorted({r["source_ip"] for r in auth_fail_records if r["source_ip"]})
+        if ips:
+            return t_count, ips[0], str(alert_metadata.get("alert_id") or "") or None
+
+    return None
+
+
 def verify_technique_sigma_lite(
     claim: Claim,
     evidence_docs: list[dict[str, Any]],
     *,
-    alert_metadata: dict[str, Any] | None = None,
+    alert_metadata: dict[str, Any] | list[dict[str, Any]] | None = None,
 ) -> dict[str, Any] | None:
     """Phase 7 C.1: 0-token Neuro-Symbolic Sigma-Lite Pre-Verifier & Negative Filter for techniques.
 
@@ -580,8 +740,21 @@ def verify_technique_sigma_lite(
 
         fail_ips: dict[str, int] = {}
         success_ips: set[str] = set()
+        auth_fail_records: list[dict[str, str]] = []
         for src, code in zip(sources, event_codes):
-            sip = str(get_nested_field(src, "source.ip") or "").strip().lower()
+            sip = normalize_ip(get_nested_field(src, "source.ip") or "")
+            if code in {"4625", "4776"}:
+                auth_fail_records.append(
+                    {
+                        "source_ip": sip,
+                        "user_name": normalize_user_name(
+                            str(get_nested_field(src, "user.name") or "")
+                        ),
+                        "host_name": normalize_host_name(
+                            str(get_nested_field(src, "host.name") or "")
+                        ),
+                    }
+                )
             if not sip:
                 continue
             if code == "4625":
@@ -621,21 +794,24 @@ def verify_technique_sigma_lite(
                 "votes": None,
             }
 
-        alert_count = _extract_alert_threshold_count(alert_metadata)
-        if alert_count >= 5 and fail_ips:
-            top_ip = sorted(fail_ips.keys())[0]
+        bound_match = _match_scoped_threshold_alert(alert_metadata, auth_fail_records)
+        if bound_match is not None:
+            alert_count, matched_ip, matched_alert_id = bound_match
+            actual_meta: dict[str, Any] = {
+                "source.ip": matched_ip,
+                "cited_fail_count": fail_ips.get(matched_ip, len(auth_fail_records)),
+                "alert_event_count": alert_count,
+            }
+            if matched_alert_id:
+                actual_meta["alert_id"] = matched_alert_id
             return {
                 "label": "supported",
                 "method": "l2_sigma_lite",
                 "reason": (
-                    f"Sigma-Lite positive confirm: alert threshold metadata reports {alert_count} failed logon "
-                    f"events with cited 4625 sample(s) from source.ip '{top_ip}'."
+                    f"Sigma-Lite positive confirm: scoped threshold alert reports {alert_count} failed logon "
+                    f"events bound to cited 4625/4776 sample(s) from source.ip '{matched_ip}'."
                 ),
-                "actual_values": {
-                    "source.ip": top_ip,
-                    "cited_fail_count": fail_ips[top_ip],
-                    "alert_event_count": alert_count,
-                },
+                "actual_values": actual_meta,
                 "tokens_used": 0,
                 "cache_hit": False,
                 "votes": None,

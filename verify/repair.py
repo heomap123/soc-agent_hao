@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable
 from typing import Any
 
@@ -12,26 +13,29 @@ REPAIRABLE_LABELS: frozenset[str] = frozenset({"unsupported", "contradicted"})
 
 
 def mask_real_ids_with_aliases(value: Any, real_to_alias: dict[str, str]) -> Any:
-    """Recursively replace real ES _ids with session short aliases (L01..) in strings, dicts, and lists."""
+    """Recursively replace real ES _ids with session short aliases (L01..) via single-pass boundary regex."""
     if not real_to_alias:
         return value
 
-    # Sort descending by length so shorter IDs cannot partially corrupt longer IDs
-    ordered_pairs = sorted(
-        ((str(real_id), str(alias)) for real_id, alias in real_to_alias.items() if real_id and alias),
-        key=lambda kv: len(kv[0]),
-        reverse=True,
-    )
-    if not ordered_pairs:
+    # Keep only non-empty keys/values and sort descending by key length for longest-first alternation
+    cleaned_map: dict[str, str] = {
+        str(real_id): str(alias)
+        for real_id, alias in real_to_alias.items()
+        if str(real_id) and str(alias)
+    }
+    if not cleaned_map:
         return value
+
+    sorted_ids = sorted(cleaned_map.keys(), key=len, reverse=True)
+    pattern = re.compile(
+        r"(?<![A-Za-z0-9_-])(?:"
+        + "|".join(re.escape(k) for k in sorted_ids)
+        + r")(?![A-Za-z0-9_-])"
+    )
 
     def _mask(node: Any) -> Any:
         if isinstance(node, str):
-            text = node
-            for real_id, alias in ordered_pairs:
-                if real_id in text:
-                    text = text.replace(real_id, alias)
-            return text
+            return pattern.sub(lambda m: cleaned_map[m.group(0)], node)
         if isinstance(node, list):
             return [_mask(item) for item in node]
         if isinstance(node, tuple):

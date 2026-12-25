@@ -28,6 +28,7 @@ from tools.registry import ToolRegistry
 from tools.sandbox import ToolSandbox
 from triage.report import generate_triage_report
 from verify.cache import VerifierCache
+from verify.l2_rules import build_alert_metadata
 from verify.pipeline import VerificationPipeline
 from verify.repair import REPAIRABLE_LABELS, RepairManager
 
@@ -101,6 +102,7 @@ def _run_stage_wise_cf3_cf4(
                     "registry": registry,
                     "round1": round1,
                     "seen_log_ids": set(round1["seen_log_ids"]),
+                    "alert_metadata": build_alert_metadata(inc["alerts"]),
                     "cf3_chains": cf3_chains,
                     "cf3_report": cf3_report,
                 }
@@ -120,10 +122,18 @@ def _run_stage_wise_cf3_cf4(
         rejected_claims: list[Claim] = []
         repair_messages: list[RepairMessage] = []
         for claim in item["round1"]["claims"]:
-            ver = v_pipe.verify_claim(claim, item["seen_log_ids"])
+            ver = v_pipe.verify_claim(
+                claim,
+                item["seen_log_ids"],
+                alert_metadata=item["alert_metadata"],
+            )
             initial_results.append((claim, ver))
             if ver["label"] in REPAIRABLE_LABELS:
-                msg = repair_manager.request_repair(claim, ver)
+                msg = repair_manager.request_repair(
+                    claim,
+                    ver,
+                    real_to_alias=item["registry"].sandbox.real_to_alias,
+                )
                 if msg is not None:
                     rejected_claims.append(claim)
                     repair_messages.append(msg)
@@ -191,7 +201,11 @@ def _run_stage_wise_cf3_cf4(
                 cf4_final_claims.append(attached)
                 continue
 
-            reverified = v_pipe.verify_claim(revised, item["seen_log_ids"])
+            reverified = v_pipe.verify_claim(
+                revised,
+                item["seen_log_ids"],
+                alert_metadata=item["alert_metadata"],
+            )
             still_failed = reverified["label"] in REPAIRABLE_LABELS
             ver_final = {**reverified, "withdrawn": still_failed}
             attached = revised.model_copy(update={"verification": ver_final})
@@ -219,6 +233,8 @@ def _run_stage_wise_cf3_cf4(
             verify_enabled=True,
             verification_pipeline=v_pipe,
             seen_log_ids=item["seen_log_ids"],
+            alert_metadata=item["alert_metadata"],
+            alias_to_real=item["registry"].sandbox.alias_to_real,
             settings=cfg,
         )
 

@@ -2,7 +2,8 @@
 
 > **Mã phát hiện / đề xuất xử lý:** `F-02` (P0), `F-04` / `EVO-13a` (P1), `F-08` / `EVO-13b` (P2), `EVO-12` (modified), `EVO-14` (chỉ phần telemetry; hoãn rule mới)  
 > **Phụ thuộc:** Phase 08 hoàn tất  
-> **Chế độ thực thi:** 100% offline trên `d:/soc-agent/` (dùng `httpx.MockTransport` & `LLM_MOCK_MODE=true`)
+> **Chế độ thực thi:** 100% offline trên `d:/soc-agent/` (dùng `httpx.MockTransport` & `LLM_MOCK_MODE=true`)  
+> **Căn chỉnh Cổng 8→9 (2026-12-25):** Đối chiếu `PHASE_08_REPORT.md` — `quote_match_mode` (`"raw" | "sanitized_projection" | None`) nằm trực tiếp ở top-level kết quả `verify_claim_l1()` / `VerificationPipeline.verify_claim()` (tức `claim["verification"]["quote_match_mode"]`), và `method="l2_sigma_lite"` được ghi cho cả `supported`/`contradicted` của Sigma-Lite (ca abstain chuyển sang `method="l2_llm"`). Phase 09 đọc telemetry trực tiếp từ các khóa này (và bổ sung `quote_match_mode` vào `paired_log["verified_claims_cf4"]` trong `eval/harness.py`).
 
 ---
 

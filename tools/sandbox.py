@@ -146,7 +146,7 @@ def _extract_row_id_and_source(row: dict[str, Any]) -> tuple[str, dict[str, Any]
     return real_id, row
 
 
-FOLDABLE_EVENT_CODES: frozenset[str] = frozenset({"4625", "4624", "4776", "5156", "5140"})
+FOLDABLE_EVENT_CODES: frozenset[str] = frozenset({"4625", "4776", "5156", "5140"})
 FOLDABLE_EVENT_DATASETS: frozenset[str] = frozenset({"nftables", "suricata.eve"})
 DEFAULT_FOLD_SAMPLE_IDS: int = 5
 

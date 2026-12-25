@@ -11,6 +11,7 @@ from pydantic import ValidationError
 from agent.prompts import TRIAGE_SYSTEM_PROMPT
 from config.loader import Settings, load_settings
 from config.schemas import ActionProposal, Claim
+from tools.sandbox import resolve_log_id_aliases
 
 # 3-tier response policy (Tier 2 & Tier 3 always require analyst approval + rollback plan)
 ACTION_TYPE_TO_TIER: dict[str, int] = {
@@ -99,6 +100,8 @@ def generate_triage_report(
     verify_enabled: bool = True,
     verification_pipeline: Any | None = None,
     seen_log_ids: set[str] | None = None,
+    alert_metadata: dict[str, Any] | list[dict[str, Any]] | None = None,
+    alias_to_real: dict[str, str] | None = None,
     settings: Settings | None = None,
     model: str | None = None,
     temperature: float | None = None,
@@ -185,20 +188,29 @@ def generate_triage_report(
                 continue
 
             if verification_pipeline is not None:
-                ver_res = verification_pipeline.verify_claim(parsed_claim, effective_seen)
+                resolved_claim = (
+                    resolve_log_id_aliases([parsed_claim], alias_to_real)[0]
+                    if alias_to_real
+                    else parsed_claim
+                )
+                ver_res = verification_pipeline.verify_claim(
+                    resolved_claim,
+                    effective_seen,
+                    alert_metadata=alert_metadata,
+                )
                 report_reverification.append(
-                    {"claim_id": parsed_claim.claim_id, "verification": ver_res}
+                    {"claim_id": resolved_claim.claim_id, "verification": ver_res}
                 )
                 if ver_res.get("label") == "supported":
                     verified_extra_claims.append(
-                        parsed_claim.model_copy(update={"verification": ver_res}).model_dump(
+                        resolved_claim.model_copy(update={"verification": ver_res}).model_dump(
                             mode="json"
                         )
                     )
                 else:
                     unverified_flags.append(
                         {
-                            "claim_id": parsed_claim.claim_id,
+                            "claim_id": resolved_claim.claim_id,
                             "status": "chưa kiểm chứng",
                             "label": str(ver_res.get("label", "unsupported")),
                             "reason": f"Report re-verification failed: {ver_res.get('reason', '')}",
