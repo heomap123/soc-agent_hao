@@ -158,17 +158,102 @@ def compute_mitre_accuracy_L6(
     }
 
 
+def compute_sigma_lite_stats(
+    claims_or_verifications: Sequence[dict[str, Any]],
+) -> dict[str, Any]:
+    """Compute EVO-14 telemetry for Sigma-Lite coverage and abstention rate on technique claims."""
+    technique_total = 0
+    sigma_handled = 0
+    sigma_supported = 0
+    sigma_contradicted = 0
+
+    for item in claims_or_verifications:
+        if not isinstance(item, dict):
+            continue
+        ver = item.get("verification") if isinstance(item.get("verification"), dict) else item
+        subtype = str(item.get("subtype") or ver.get("subtype") or "").strip().lower()
+        method = str(ver.get("method") or "").strip().lower()
+        label = str(ver.get("label") or "").strip().lower()
+
+        is_technique = subtype == "technique" or method == "l2_sigma_lite"
+        if not is_technique:
+            continue
+        # Only count technique claims that passed L1 (or have no explicit L1 fail)
+        if method == "l1_structure" or str(ver.get("L1") or "").lower() == "fail":
+            continue
+
+        technique_total += 1
+        if method == "l2_sigma_lite":
+            sigma_handled += 1
+            if label == "supported":
+                sigma_supported += 1
+            elif label == "contradicted":
+                sigma_contradicted += 1
+
+    coverage = _safe_div(sigma_handled, technique_total)
+    abstention = _safe_div(technique_total - sigma_handled, technique_total)
+    return {
+        "technique_claims_total": technique_total,
+        "sigma_lite_handled": sigma_handled,
+        "sigma_lite_supported": sigma_supported,
+        "sigma_lite_contradicted": sigma_contradicted,
+        "sigma_lite_coverage": coverage,
+        "sigma_lite_abstention_rate": abstention,
+    }
+
+
+def compute_quote_match_mode_counts(
+    claims_or_verifications: Sequence[dict[str, Any]],
+) -> dict[str, int]:
+    """Count L1 quote_match_mode occurrences ('raw' vs 'sanitized_projection' vs 'none')."""
+    counts: dict[str, int] = {"raw": 0, "sanitized_projection": 0, "none": 0}
+    for item in claims_or_verifications:
+        if not isinstance(item, dict):
+            continue
+        ver = item.get("verification") if isinstance(item.get("verification"), dict) else item
+        mode = ver.get("quote_match_mode")
+        if mode == "raw":
+            counts["raw"] += 1
+        elif mode == "sanitized_projection":
+            counts["sanitized_projection"] += 1
+        else:
+            counts["none"] += 1
+    return counts
+
+
 def compute_cost_metrics_K1(
     llm_call_logs: Sequence[dict[str, Any]],
     *,
     tool_calls_count: int = 0,
     verifier_results: Sequence[dict[str, Any]] | None = None,
-) -> dict[str, float]:
-    """Compute K1: tokens, tool calls, avg latency, cache-hit rate, and 3-vote trigger rate."""
+    claims: Sequence[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Compute K1: tokens, tool calls, avg/cold/warm latency, cache-hit, 3-vote, Sigma-Lite & quote telemetry."""
     prompt_tokens = sum(int(r.get("prompt_tokens", 0)) for r in llm_call_logs)
     completion_tokens = sum(int(r.get("completion_tokens", 0)) for r in llm_call_logs)
     latencies = [float(r.get("latency_ms", 0.0)) for r in llm_call_logs]
     avg_latency = _safe_div(sum(latencies), len(latencies))
+
+    has_run_id = any("run_id" in r and r.get("run_id") is not None for r in llm_call_logs)
+    cold_latencies: list[float] = []
+    warm_latencies: list[float] = []
+    for r in llm_call_logs:
+        lat = float(r.get("latency_ms", 0.0))
+        is_hit = bool(r.get("cache_hit"))
+        if has_run_id:
+            run_num = int(r.get("run_id") or 1)
+            if run_num == 1 and not is_hit:
+                cold_latencies.append(lat)
+            else:
+                warm_latencies.append(lat)
+        else:
+            if is_hit:
+                warm_latencies.append(lat)
+            else:
+                cold_latencies.append(lat)
+
+    cold_run_latency_ms = _safe_div(sum(cold_latencies), len(cold_latencies))
+    warm_cache_latency_ms = _safe_div(sum(warm_latencies), len(warm_latencies))
 
     ver_items = list(verifier_results or [])
     if ver_items:
@@ -183,14 +268,22 @@ def compute_cost_metrics_K1(
         cache_hit_rate = _safe_div(cache_hits, len(verifier_logs))
         three_vote_rate = _safe_div(three_votes, len(verifier_logs))
 
+    telemetry_source = list(claims) if claims is not None else ver_items
+    sigma_lite_stats = compute_sigma_lite_stats(telemetry_source)
+    quote_match_mode_counts = compute_quote_match_mode_counts(telemetry_source)
+
     return {
         "K1_prompt_tokens": float(prompt_tokens),
         "K1_completion_tokens": float(completion_tokens),
         "K1_total_tokens": float(prompt_tokens + completion_tokens),
         "K1_tool_calls": float(tool_calls_count),
         "K1_avg_latency_ms": avg_latency,
+        "cold_run_latency_ms": cold_run_latency_ms,
+        "warm_cache_latency_ms": warm_cache_latency_ms,
         "K1_cache_hit_rate": cache_hit_rate,
         "K1_three_vote_trigger_rate": three_vote_rate,
+        "sigma_lite_stats": sigma_lite_stats,
+        "quote_match_mode_counts": quote_match_mode_counts,
     }
 
 

@@ -20,6 +20,7 @@ from collectors.alert_reader import AlertReader
 from collectors.es_client import create_es_client
 from config.loader import PROJECT_ROOT, Settings, load_settings
 from config.schemas import Claim, RepairMessage
+from eval.metrics.chain_metrics import compute_quote_match_mode_counts, compute_sigma_lite_stats
 from eval.sampling import build_blind_labeling_items, stratified_sample_claims
 from graph.candidates import generate_candidate_links
 from graph.cf1_baseline import build_cf1_chains
@@ -255,6 +256,7 @@ def _run_stage_wise_cf3_cf4(
                     "withdrawn": r["withdrawn"],
                     "status": r["status"],
                     "method": r["verification"].get("method"),
+                    "quote_match_mode": r["verification"].get("quote_match_mode"),
                 }
                 for r in cf4_records
             ],
@@ -504,6 +506,14 @@ def run_evaluation_harness(
     _write_jsonl(blind_path, blind_items)
     _write_jsonl(keymap_path, private_key_map)
 
+    cf4_claims_all = [
+        c
+        for r in run_records
+        if r.get("config") == "CF4"
+        for c in (r.get("claims") or [])
+        if isinstance(c, dict)
+    ]
+
     return {
         "runs_path": str(runs_path),
         "blind_package_path": str(blind_path),
@@ -513,6 +523,8 @@ def run_evaluation_harness(
         "configs_executed": sorted({r["config"] for r in run_records}),
         "stage_wise": stage_wise,
         "stage_order": stage_order,
+        "sigma_lite_stats": compute_sigma_lite_stats(cf4_claims_all),
+        "quote_match_mode_counts": compute_quote_match_mode_counts(cf4_claims_all),
     }
 
 

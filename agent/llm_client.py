@@ -6,6 +6,7 @@ import json
 import os
 import re
 import time
+import warnings
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -179,6 +180,7 @@ class OllamaLLMClient:
         env_path: str | Path | None = None,
         llm_profile: str | None = None,
         num_ctx: int | None = None,
+        use_gbnf_schema: bool | None = None,
         transport: httpx.BaseTransport | None = None,
     ) -> None:
         load_dotenv(env_path=env_path, override=False)
@@ -205,13 +207,43 @@ class OllamaLLMClient:
             if timeout_sec is not None
             else float(os.getenv("LLM_TIMEOUT_SEC", "240"))
         )
+        cfg = load_settings()
         env_num_ctx = _env_nonempty("OLLAMA_NUM_CTX")
         self.num_ctx: int | None = (
             int(num_ctx)
             if num_ctx is not None
             else (int(env_num_ctx) if env_num_ctx is not None else None)
         )
-        cfg = load_settings()
+
+        fallback_shared_ctx = (
+            int(num_ctx)
+            if num_ctx is not None
+            else (int(env_num_ctx) if env_num_ctx is not None else cfg.ollama_num_ctx)
+        )
+        self.num_ctx_by_role: dict[str, int] = {
+            "agent": int(
+                _env_nonempty("OLLAMA_NUM_CTX_AGENT")
+                or (int(num_ctx) if num_ctx is not None else (int(env_num_ctx) if env_num_ctx is not None else cfg.ollama_num_ctx_agent))
+            ),
+            "triage": int(
+                _env_nonempty("OLLAMA_NUM_CTX_TRIAGE")
+                or (int(num_ctx) if num_ctx is not None else (int(env_num_ctx) if env_num_ctx is not None else cfg.ollama_num_ctx_triage))
+            ),
+            "verifier": int(
+                _env_nonempty("OLLAMA_NUM_CTX_VERIFIER")
+                or (int(num_ctx) if num_ctx is not None else cfg.ollama_num_ctx_verifier)
+            ),
+        }
+        self._fallback_shared_ctx: int = fallback_shared_ctx
+        self.verifier_ctx_escalate_tokens: int = int(
+            _env_nonempty("OLLAMA_VERIFIER_CTX_ESCALATE_TOKENS")
+            or cfg.ollama_verifier_ctx_escalate_tokens
+        )
+        self.use_gbnf_schema: bool = (
+            use_gbnf_schema
+            if use_gbnf_schema is not None
+            else _parse_bool(_env_nonempty("OLLAMA_USE_GBNF_SCHEMA"), default=cfg.ollama_use_gbnf_schema)
+        )
         self.num_predict_by_role: dict[str, int] = {
             "agent": int(_env_nonempty("OLLAMA_NUM_PREDICT_AGENT") or cfg.ollama_num_predict_agent),
             "verifier": int(
@@ -221,12 +253,60 @@ class OllamaLLMClient:
                 _env_nonempty("OLLAMA_NUM_PREDICT_TRIAGE") or cfg.ollama_num_predict_triage
             ),
         }
+        self.config_warnings: list[str] = []
+        self._check_same_model_ctx_mismatch()
+
         self.transport: httpx.BaseTransport | None = transport
         self._http_client: httpx.Client | None = None
 
         resolved_log_dir = log_dir if log_dir is not None else os.getenv("LOG_DIR", "logs")
         self.log_dir: Path = Path(resolved_log_dir)
         self.log_file: Path = self.log_dir / "llm_calls.jsonl"
+
+    def _check_same_model_ctx_mismatch(self) -> None:
+        """Warn if triage shares the same Ollama model as agent but configures a different num_ctx (runner reload risk)."""
+        agent_route = self.resolve_route(role="agent")
+        triage_route = self.resolve_route(role="triage")
+        if (
+            agent_route.provider == "ollama"
+            and triage_route.provider == "ollama"
+            and agent_route.model == triage_route.model
+            and self.num_ctx_by_role["agent"] != self.num_ctx_by_role["triage"]
+        ):
+            msg = (
+                f"Ollama runner reload warning: triage and agent share model '{agent_route.model}' "
+                f"but use different num_ctx (agent={self.num_ctx_by_role['agent']}, "
+                f"triage={self.num_ctx_by_role['triage']}). Align ollama_num_ctx_triage with ollama_num_ctx_agent."
+            )
+            self.config_warnings.append(msg)
+            warnings.warn(msg, UserWarning, stacklevel=3)
+
+    def resolve_num_ctx(
+        self,
+        role: str,
+        messages: list[dict[str, Any]] | None = None,
+        override_num_ctx: int | None = None,
+    ) -> tuple[int, bool]:
+        """Resolve role-based num_ctx with conservative auto-escalation (4096 -> 8192 -> 16384) for verifier."""
+        if override_num_ctx is not None:
+            return int(override_num_ctx), False
+
+        role_key = role.strip().lower() if role else "agent"
+        base_ctx = self.num_ctx_by_role.get(role_key, self._fallback_shared_ctx)
+        if role_key != "verifier":
+            return base_ctx, False
+
+        est_tokens = _estimate_tokens(messages or [])
+        threshold = self.verifier_ctx_escalate_tokens
+        if base_ctx <= 4096:
+            if est_tokens <= threshold:
+                return base_ctx, False
+            if est_tokens <= max(threshold * 2, 6400):
+                return 8192, True
+            return 16384, True
+        if base_ctx <= 8192 and est_tokens > max(threshold * 2, int(base_ctx * 0.78)):
+            return 16384, True
+        return base_ctx, False
 
     def __enter__(self) -> OllamaLLMClient:
         return self
@@ -323,10 +403,16 @@ class OllamaLLMClient:
         votes: int | None = None,
         expect_json: bool = True,
         num_predict: int | None = None,
+        num_ctx: int | None = None,
     ) -> dict[str, Any]:
         """Route a chat request to Mock or active backend (ollama / openai_compat / gemini)."""
         msg_list = list(messages or [])
         resolved_num_predict = self.resolve_num_predict(role=role, override=num_predict)
+        num_ctx_used, num_ctx_escalated = self.resolve_num_ctx(
+            role=role,
+            messages=msg_list,
+            override_num_ctx=num_ctx,
+        )
         start = time.perf_counter()
 
         if self.mock_mode:
@@ -348,6 +434,7 @@ class OllamaLLMClient:
                     think=think,
                     expect_json=expect_json,
                     num_predict=resolved_num_predict,
+                    num_ctx_used=num_ctx_used,
                 )
             elif provider == "openai_compat":
                 result, prompt_tokens, completion_tokens = self._call_openai_compat(
@@ -378,6 +465,9 @@ class OllamaLLMClient:
             llm_profile=self.llm_profile,
             provider=provider,
             num_predict=resolved_num_predict,
+            num_ctx_used=num_ctx_used,
+            num_ctx_escalated=num_ctx_escalated,
+            use_gbnf_schema=self.use_gbnf_schema,
             response=result,
             params={"think": think, "has_json_schema": json_schema is not None},
             cache_hit=cache_hit,
@@ -395,16 +485,16 @@ class OllamaLLMClient:
         think: bool,
         expect_json: bool,
         num_predict: int,
+        num_ctx_used: int,
     ) -> tuple[dict[str, Any], int, int]:
         options: dict[str, Any] = {
             "temperature": temperature,
             "num_predict": num_predict,
+            "num_ctx": num_ctx_used,
         }
-        if self.num_ctx is not None:
-            options["num_ctx"] = self.num_ctx
 
         resolved_format: Any
-        if isinstance(json_schema, dict):
+        if isinstance(json_schema, dict) and self.use_gbnf_schema:
             resolved_format = inline_json_schema(json_schema)
         elif expect_json:
             resolved_format = "json"
@@ -622,6 +712,9 @@ class OllamaLLMClient:
         llm_profile: str,
         provider: str,
         num_predict: int,
+        num_ctx_used: int,
+        num_ctx_escalated: bool,
+        use_gbnf_schema: bool,
         response: dict[str, Any],
         params: dict[str, Any],
         cache_hit: bool,
@@ -637,6 +730,9 @@ class OllamaLLMClient:
             "provider": provider,
             "temperature": temperature,
             "num_predict": num_predict,
+            "num_ctx_used": num_ctx_used,
+            "num_ctx_escalated": num_ctx_escalated,
+            "use_gbnf_schema": use_gbnf_schema,
             "prompt_tokens": prompt_tokens,
             "completion_tokens": completion_tokens,
             "latency_ms": latency_ms,

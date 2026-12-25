@@ -2,7 +2,8 @@
 
 > **Mã phát hiện / đề xuất xử lý:** `F-05` (P1), `F-09` (doc note), khung nghiệm thu Live Smoke-Test 15 phút  
 > **Phụ thuộc:** Phase 08 và Phase 09 đã hoàn tất  
-> **Chế độ thực thi:** 100% offline trên `d:/soc-agent/`
+> **Chế độ thực thi:** 100% offline trên `d:/soc-agent/`  
+> **Căn chỉnh Cổng 9→10 (2026-12-25):** Git repo (`main`) và `.gitignore` chuẩn đã được khởi tạo từ Bước 0 (`731ebba`). Đối chiếu `PHASE_09_REPORT.md` — `run_manifest.json` sử dụng trực tiếp các khóa thực tế của `Settings` (`llm_profile`, `ollama_use_gbnf_schema`, `num_ctx_by_role={"agent": ollama_num_ctx_agent, "triage": ollama_num_ctx_triage, "verifier": ollama_num_ctx_verifier}`), `compute_config_hash(settings)` băm toàn bộ `settings.model_dump(mode="json")`, và `scripts/smoke_live_check.py` đọc trực tiếp cấu trúc `logs/llm_calls.jsonl` (có `num_ctx_used`, `num_ctx_escalated`, `use_gbnf_schema`) và output `scripts/bench_ollama_nuc.py`.
 
 ---
 

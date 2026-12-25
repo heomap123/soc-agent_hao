@@ -15,6 +15,7 @@ from tools.helper_tools import lookup_attack
 from verify.cache import (
     VerifierCache,
     build_cache_key,
+    compute_artifact_hash,
     hash_evidence_docs,
     normalize_claim_for_cache,
 )
@@ -153,12 +154,35 @@ def verify_claim_l2_llm(
         if tid:
             attack_info = lookup_attack(technique_id=tid)
 
+    # Resolve verifier artifact metadata for cache invalidation (F-04 / EVO-13a)
+    if hasattr(llm_client, "resolve_route") and not getattr(llm_client, "mock_mode", False):
+        route = llm_client.resolve_route(role="verifier", model=model)
+        resolved_provider = route.provider
+        resolved_model = route.model
+    elif hasattr(llm_client, "provider"):
+        resolved_provider = str(getattr(llm_client, "provider"))
+        resolved_model = model
+    else:
+        resolved_provider = "ollama" if cfg.llm_profile == "local" else cfg.llm_profile
+        resolved_model = model
+
+    use_gbnf = bool(getattr(llm_client, "use_gbnf_schema", cfg.ollama_use_gbnf_schema))
+    artifact_hash = compute_artifact_hash(
+        prompt_ver=prompt_version,
+        verifier_prompt=VERIFIER_SYSTEM_PROMPT,
+        provider=resolved_provider,
+        model=resolved_model,
+        use_gbnf_schema=use_gbnf,
+        mitre_entry=attack_info,
+    )
+
     # 1. Deterministic Cache lookup
     cache_key = build_cache_key(
         claim_normalized=normalize_claim_for_cache(claim),
         evidence_log_ids=[ev.log_id for ev in claim.evidence],
         evidence_content_hash=hash_evidence_docs(evidence_docs),
         verifier_prompt_version=f"{prompt_version}:crit={int(critical)}",
+        artifact_hash=artifact_hash,
     )
     if cache is not None:
         cached = cache.get(cache_key)

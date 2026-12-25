@@ -45,16 +45,40 @@ def hash_evidence_docs(evidence_docs: list[dict[str, Any]]) -> str:
     return hashlib.sha256(raw).hexdigest()
 
 
+def compute_artifact_hash(
+    *,
+    prompt_ver: str,
+    verifier_prompt: str,
+    provider: str,
+    model: str,
+    use_gbnf_schema: bool,
+    mitre_entry: dict[str, Any] | None = None,
+) -> str:
+    """Compute SHA-256 hash over verifier prompt, provider/model, GBNF toggle, and scoped MITRE entry."""
+    payload = {
+        "prompt_ver": str(prompt_ver),
+        "verifier_prompt": str(verifier_prompt),
+        "provider": str(provider).strip().lower(),
+        "model": str(model).strip(),
+        "use_gbnf_schema": bool(use_gbnf_schema),
+        "mitre_entry": mitre_entry if mitre_entry is not None else None,
+    }
+    return hashlib.sha256(canonical_json(payload).encode("utf-8")).hexdigest()
+
+
 def build_cache_key(
     *,
     claim_normalized: str,
     evidence_log_ids: list[str],
     evidence_content_hash: str,
     verifier_prompt_version: str,
+    artifact_hash: str | None = None,
 ) -> str:
-    """SHA-256(claim_normalized + evidence_log_id + evidence_content_hash + verifier_prompt_version)."""
+    """SHA-256(claim_normalized + evidence_log_id + evidence_content_hash + verifier_prompt_version [+ artifact_hash])."""
     joined_ids = ",".join(sorted(str(lid) for lid in evidence_log_ids))
     material = f"{claim_normalized}|{joined_ids}|{evidence_content_hash}|{verifier_prompt_version}"
+    if artifact_hash:
+        material = f"{material}|{artifact_hash}"
     return hashlib.sha256(material.encode("utf-8")).hexdigest()
 
 

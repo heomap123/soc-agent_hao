@@ -866,6 +866,7 @@ def run_paired_cf3_cf4(
                 "withdrawn": r["withdrawn"],
                 "status": r["status"],
                 "method": r["verification"].get("method"),
+                "quote_match_mode": r["verification"].get("quote_match_mode"),
             }
             for r in cf4_records
         ],
