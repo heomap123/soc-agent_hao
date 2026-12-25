@@ -1,0 +1,29 @@
+# Frozen configuration parameters for soc-agent (IAP491 - Nhóm 05)
+t_login_minutes: 5
+t_chain_minutes: 60
+delta_clock_seconds: 2
+max_tool_rounds: 8
+max_repair_rounds: 2
+max_rows_per_tool: 50
+agent_temperature: 0.3
+verifier_temp_primary: 0.0
+verifier_temp_vote: 0.2
+shared_hosts:
+  - srv01
+  - dc01
+protected_accounts:
+  - administrator
+  - adm.it
+  - krbtgt
+  - guest
+  - svc_soar
+  - svc_sql
+  - svc_backup
+
+# LLM Router & CPU-only NUC 13 Pro defaults (local | api | hybrid)
+llm_profile: local
+llm_timeout_sec: 240
+ollama_num_ctx: 16384
+ollama_num_predict_verifier: 256
+ollama_num_predict_agent: 1536
+ollama_num_predict_triage: 1024

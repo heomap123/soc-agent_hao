@@ -1,0 +1,320 @@
+{
+  "scenario": "S2_CONCURRENT_ATTACKS",
+  "description": "Two concurrent attack chains within T_chain: Chain A (WS01 -> SRV01 by j.doe) and Chain B (ATK01 -> WS02 -> SRV01 by m.smith), sharing SRV01 in the same window so naive CF1 merges them while evidence-based graph + merge separates them into 2 chains.",
+  "documents": [
+    {
+      "_index": ".alerts-security.alerts-default",
+      "_id": "ALT-S2-A1",
+      "_source": {
+        "@timestamp": "2026-12-24T08:00:00Z",
+        "kibana.alert.uuid": "ALT-S2-A1",
+        "kibana.alert.rule.name": "Suspicious PowerShell Encoded Execution",
+        "kibana.alert.rule.type": "query",
+        "kibana.alert.rule.threat": [
+          {
+            "framework": "MITRE ATT&CK",
+            "technique": [{"id": "T1059.001", "name": "PowerShell"}]
+          }
+        ],
+        "kibana.alert.ancestors": [
+          {"index": "winlogbeat-8.19.0", "id": "log-a1-proc"}
+        ],
+        "host": {"name": "WS01.lab.local", "ip": ["10.10.20.11"]},
+        "user": {"name": "LAB\\j.doe"},
+        "process": {
+          "name": "powershell.exe",
+          "entity_id": "guid-ws01-ps-1",
+          "parent": {"entity_id": "guid-ws01-cmd-0", "name": "cmd.exe"}
+        },
+        "lab": {"logon_id": "0x1a2b3"}
+      }
+    },
+    {
+      "_index": ".alerts-security.alerts-default",
+      "_id": "ALT-S2-A2",
+      "_source": {
+        "@timestamp": "2026-12-24T08:03:00Z",
+        "kibana.alert.uuid": "ALT-S2-A2",
+        "kibana.alert.rule.name": "Lateral Movement via SMB to SRV01",
+        "kibana.alert.rule.type": "query",
+        "kibana.alert.rule.threat": [
+          {
+            "framework": "MITRE ATT&CK",
+            "technique": [{"id": "T1021.002", "name": "SMB/Windows Admin Shares"}]
+          }
+        ],
+        "kibana.alert.ancestors": [
+          {"index": "winlogbeat-8.19.0", "id": "log-a2-logon"}
+        ],
+        "host": {"name": "SRV01.lab.local", "ip": ["10.10.10.20"]},
+        "user": {"name": "j.doe@lab.local"},
+        "source": {"ip": "10.10.20.11"},
+        "destination": {"ip": "10.10.10.20"},
+        "lab": {"logon_id": "0x9f8e7"}
+      }
+    },
+    {
+      "_index": ".alerts-security.alerts-default",
+      "_id": "ALT-S2-A3",
+      "_source": {
+        "@timestamp": "2026-12-24T08:04:30Z",
+        "kibana.alert.uuid": "ALT-S2-A3",
+        "kibana.alert.rule.name": "Suspicious Payload Execution on SRV01",
+        "kibana.alert.rule.type": "query",
+        "kibana.alert.rule.threat": [
+          {
+            "framework": "MITRE ATT&CK",
+            "technique": [{"id": "T1105", "name": "Ingress Tool Transfer"}]
+          }
+        ],
+        "kibana.alert.ancestors": [
+          {"index": "winlogbeat-8.19.0", "id": "log-a3-exec"}
+        ],
+        "host": {"name": "SRV01.lab.local", "ip": ["10.10.10.20"]},
+        "user": {"name": "j.doe"},
+        "process": {
+          "name": "stage2.exe",
+          "entity_id": "guid-srv01-stage2",
+          "parent": {"entity_id": "guid-srv01-svc", "name": "services.exe"}
+        },
+        "file": {
+          "path": "C:\\Windows\\Temp\\stage2.exe",
+          "hash": {"sha256": "deadbeef0000111122223333444455556666777788889999aaaabbbbccccdddd"}
+        },
+        "lab": {"logon_id": "0x9f8e7"}
+      }
+    },
+    {
+      "_index": ".alerts-security.alerts-default",
+      "_id": "ALT-S2-B1",
+      "_source": {
+        "@timestamp": "2026-12-24T08:05:00Z",
+        "kibana.alert.uuid": "ALT-S2-B1",
+        "kibana.alert.rule.name": "R8 Brute Force Failed Logons",
+        "kibana.alert.rule.type": "threshold",
+        "kibana.alert.rule.threat": [
+          {
+            "framework": "MITRE ATT&CK",
+            "technique": [{"id": "T1110.001", "name": "Password Guessing"}]
+          }
+        ],
+        "kibana.alert.ancestors": [],
+        "kibana.alert.threshold_result": {
+          "cardinality": [],
+          "count": 12,
+          "terms": [
+            {"field": "source.ip", "value": "10.10.40.10"},
+            {"field": "host.name", "value": "ws02.lab.local"},
+            {"field": "user.name", "value": "m.smith"}
+          ]
+        },
+        "host": {"name": "ws02.lab.local", "ip": ["10.10.20.12"]},
+        "user": {"name": "m.smith"},
+        "source": {"ip": "10.10.40.10"}
+      }
+    },
+    {
+      "_index": ".alerts-security.alerts-default",
+      "_id": "ALT-S2-B2",
+      "_source": {
+        "@timestamp": "2026-12-24T08:06:30Z",
+        "kibana.alert.uuid": "ALT-S2-B2",
+        "kibana.alert.rule.name": "Suspicious Command Shell After Brute Force on WS02",
+        "kibana.alert.rule.type": "query",
+        "kibana.alert.rule.threat": [
+          {
+            "framework": "MITRE ATT&CK",
+            "technique": [{"id": "T1059.003", "name": "Windows Command Shell"}]
+          }
+        ],
+        "kibana.alert.ancestors": [
+          {"index": "winlogbeat-8.19.0", "id": "log-b2-cmd"}
+        ],
+        "host": {"name": "WS02.lab.local", "ip": ["10.10.20.12"]},
+        "user": {"name": "m.smith"},
+        "source": {"ip": "10.10.40.10"},
+        "process": {
+          "name": "cmd.exe",
+          "entity_id": "guid-ws02-cmd-1",
+          "parent": {"entity_id": "guid-ws02-winlogon", "name": "winlogon.exe"}
+        },
+        "lab": {"logon_id": "0x555aa"}
+      }
+    },
+    {
+      "_index": ".alerts-security.alerts-default",
+      "_id": "ALT-S2-B3",
+      "_source": {
+        "@timestamp": "2026-12-24T08:09:00Z",
+        "kibana.alert.uuid": "ALT-S2-B3",
+        "kibana.alert.rule.name": "Lateral Movement via RDP from WS02 to SRV01",
+        "kibana.alert.rule.type": "query",
+        "kibana.alert.rule.threat": [
+          {
+            "framework": "MITRE ATT&CK",
+            "technique": [{"id": "T1021.001", "name": "Remote Desktop Protocol"}]
+          }
+        ],
+        "kibana.alert.ancestors": [
+          {"index": "winlogbeat-8.19.0", "id": "log-b3-logon"}
+        ],
+        "host": {"name": "SRV01.lab.local", "ip": ["10.10.10.20"]},
+        "user": {"name": "m.smith"},
+        "source": {"ip": "10.10.20.12"},
+        "destination": {"ip": "10.10.10.20"},
+        "lab": {"logon_id": "0x777cc"}
+      }
+    },
+    {
+      "_index": "winlogbeat-8.19.0",
+      "_id": "log-a1-parent",
+      "_source": {
+        "@timestamp": "2026-12-24T07:59:50Z",
+        "event": {"category": "process", "code": "1"},
+        "host": {"name": "ws01.lab.local", "ip": ["10.10.20.11"]},
+        "user": {"name": "j.doe"},
+        "process": {
+          "name": "cmd.exe",
+          "entity_id": "guid-ws01-cmd-0",
+          "parent": {"entity_id": "guid-ws01-explorer", "name": "explorer.exe"}
+        },
+        "lab": {"logon_id": "0x1a2b3"}
+      }
+    },
+    {
+      "_index": "winlogbeat-8.19.0",
+      "_id": "log-a1-proc",
+      "_source": {
+        "@timestamp": "2026-12-24T08:00:00Z",
+        "event": {"category": "process", "code": "1"},
+        "host": {"name": "ws01.lab.local", "ip": ["10.10.20.11"]},
+        "user": {"name": "j.doe"},
+        "process": {
+          "name": "powershell.exe",
+          "command_line": "powershell.exe -enc SQBFAFgA",
+          "entity_id": "guid-ws01-ps-1",
+          "parent": {"entity_id": "guid-ws01-cmd-0", "name": "cmd.exe"}
+        },
+        "lab": {"logon_id": "0x1a2b3"}
+      }
+    },
+    {
+      "_index": "winlogbeat-8.19.0",
+      "_id": "log-a2-logon",
+      "_source": {
+        "@timestamp": "2026-12-24T08:03:00Z",
+        "event": {"category": "authentication", "code": "4624", "outcome": "success"},
+        "host": {"name": "srv01.lab.local", "ip": ["10.10.10.20"]},
+        "user": {"name": "j.doe"},
+        "source": {"ip": "10.10.20.11"},
+        "destination": {"ip": "10.10.10.20"},
+        "file": {
+          "path": "C:\\Windows\\Temp\\stage2.exe",
+          "hash": {"sha256": "deadbeef0000111122223333444455556666777788889999aaaabbbbccccdddd"}
+        },
+        "lab": {"logon_id": "0x9f8e7"}
+      }
+    },
+    {
+      "_index": "winlogbeat-8.19.0",
+      "_id": "log-a3-exec",
+      "_source": {
+        "@timestamp": "2026-12-24T08:04:30Z",
+        "event": {"category": "process", "code": "1"},
+        "host": {"name": "srv01.lab.local", "ip": ["10.10.10.20"]},
+        "user": {"name": "j.doe"},
+        "process": {
+          "name": "stage2.exe",
+          "entity_id": "guid-srv01-stage2",
+          "parent": {"entity_id": "guid-srv01-svc", "name": "services.exe"}
+        },
+        "file": {
+          "path": "C:\\Windows\\Temp\\stage2.exe",
+          "hash": {"sha256": "deadbeef0000111122223333444455556666777788889999aaaabbbbccccdddd"}
+        },
+        "lab": {"logon_id": "0x9f8e7"}
+      }
+    },
+    {
+      "_index": "winlogbeat-8.19.0",
+      "_id": "log-b1-fail-1",
+      "_source": {
+        "@timestamp": "2026-12-24T08:02:10Z",
+        "event": {"category": "authentication", "code": "4625", "outcome": "failure"},
+        "host": {"name": "ws02.lab.local", "ip": ["10.10.20.12"]},
+        "user": {"name": "m.smith"},
+        "source": {"ip": "10.10.40.10"},
+        "destination": {"ip": "10.10.20.12"},
+        "lab": {"logon_id": "0x555aa"}
+      }
+    },
+    {
+      "_index": "winlogbeat-8.19.0",
+      "_id": "log-b1-fail-2",
+      "_source": {
+        "@timestamp": "2026-12-24T08:04:45Z",
+        "event": {"category": "authentication", "code": "4625", "outcome": "failure"},
+        "host": {"name": "ws02.lab.local", "ip": ["10.10.20.12"]},
+        "user": {"name": "m.smith"},
+        "source": {"ip": "10.10.40.10"},
+        "destination": {"ip": "10.10.20.12"},
+        "lab": {"logon_id": "0x555aa"}
+      }
+    },
+    {
+      "_index": "nftables-2026.12.24",
+      "_id": "log-b1-nft-1",
+      "_source": {
+        "@timestamp": "2026-12-24T08:03:00Z",
+        "event": {"category": "network", "action": "accept"},
+        "host": {"name": "net01.lab.local"},
+        "source": {"ip": "10.10.40.10", "port": 51234},
+        "destination": {"ip": "10.10.20.12", "port": 3389},
+        "network": {"transport": "tcp"}
+      }
+    },
+    {
+      "_index": "filebeat-8.19.0",
+      "_id": "log-a2-net-1",
+      "_source": {
+        "@timestamp": "2026-12-24T08:02:55Z",
+        "event": {"category": "network", "module": "suricata"},
+        "host": {"name": "net01.lab.local"},
+        "source": {"ip": "10.10.20.11", "port": 49812},
+        "destination": {"ip": "10.10.10.20", "port": 445},
+        "network": {"transport": "tcp", "protocol": "smb"}
+      }
+    },
+    {
+      "_index": "winlogbeat-8.19.0",
+      "_id": "log-b2-cmd",
+      "_source": {
+        "@timestamp": "2026-12-24T08:06:30Z",
+        "event": {"category": "process", "code": "1"},
+        "host": {"name": "ws02.lab.local", "ip": ["10.10.20.12"]},
+        "user": {"name": "m.smith"},
+        "source": {"ip": "10.10.40.10"},
+        "process": {
+          "name": "cmd.exe",
+          "command_line": "cmd.exe /c whoami",
+          "entity_id": "guid-ws02-cmd-1",
+          "parent": {"entity_id": "guid-ws02-winlogon", "name": "winlogon.exe"}
+        },
+        "lab": {"logon_id": "0x555aa"}
+      }
+    },
+    {
+      "_index": "winlogbeat-8.19.0",
+      "_id": "log-b3-logon",
+      "_source": {
+        "@timestamp": "2026-12-24T08:09:00Z",
+        "event": {"category": "authentication", "code": "4624", "outcome": "success"},
+        "host": {"name": "srv01.lab.local", "ip": ["10.10.10.20"]},
+        "user": {"name": "m.smith"},
+        "source": {"ip": "10.10.20.12"},
+        "destination": {"ip": "10.10.10.20"},
+        "lab": {"logon_id": "0x777cc"}
+      }
+    }
+  ]
+}

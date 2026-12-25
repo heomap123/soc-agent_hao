@@ -1,0 +1,303 @@
+{
+  "T1003": {
+    "technique_id": "T1003",
+    "name": "OS Credential Dumping",
+    "tactics": ["credential-access"],
+    "description": "Adversaries may attempt to dump credentials to obtain account login and credential material.",
+    "required_observables": [
+      "Access to LSASS memory (Sysmon EID 10 targeting lsass.exe), SAM/SECURITY/NTDS.dit registry hive dump, or credential-dumping tool execution"
+    ],
+    "negative_indicators": [
+      "Routine authentication or logon events without memory access, hive export, or credential-dumping commands",
+      "Benign OS/AV processes (msmpeng.exe, svchost.exe, csrss.exe) reading lsass.exe"
+    ]
+  },
+  "T1003.001": {
+    "technique_id": "T1003.001",
+    "name": "OS Credential Dumping: LSASS Memory",
+    "tactics": ["credential-access"],
+    "description": "Adversaries may attempt to access credential material stored in the process memory of LSASS.",
+    "required_observables": [
+      "Sysmon EID 10 targeting lsass.exe from a non-system/suspicious process (e.g. procdump, mimikatz, comsvcs.dll MiniDump, powershell)",
+      "OR command line explicitly referencing lsass.exe memory dump (sekurlsa, procdump -ma lsass, MiniDump)"
+    ],
+    "negative_indicators": [
+      "No reference to lsass.exe, MiniDump, procdump, or Sysmon EID 10 in cited evidence",
+      "SourceImage is a standard whitelisted Windows/AV binary (msmpeng.exe, svchost.exe, csrss.exe, taskmgr.exe)"
+    ]
+  },
+  "T1021": {
+    "technique_id": "T1021",
+    "name": "Remote Services",
+    "tactics": ["lateral-movement"],
+    "description": "Adversaries may use valid accounts to log into a service that accepts remote connections.",
+    "required_observables": [
+      "Remote network/interactive logon (EID 4624 LogonType 3 or 10) from a distinct source host/IP to a target host",
+      "Remote service access over RDP (3389), SMB (445), WinRM (5985/5986), or SSH (22)"
+    ],
+    "negative_indicators": [
+      "Local-only logon (LogonType 2) with loopback/empty source.ip",
+      "Failed-only authentication attempts without remote session or service access"
+    ]
+  },
+  "T1021.001": {
+    "technique_id": "T1021.001",
+    "name": "Remote Services: Remote Desktop Protocol",
+    "tactics": ["lateral-movement"],
+    "description": "Adversaries may use valid accounts to log into a computer using the Remote Desktop Protocol (RDP).",
+    "required_observables": [
+      "Windows EID 4624 with LogonType 10 (RemoteInteractive) or RDP network flow to TCP/3389",
+      "Distinct source.ip initiating the remote desktop session"
+    ],
+    "negative_indicators": [
+      "LogonType 2 (local console) or LogonType 3 (SMB/WinRM network logon) with no TCP/3389 activity"
+    ]
+  },
+  "T1021.002": {
+    "technique_id": "T1021.002",
+    "name": "Remote Services: SMB/Windows Admin Shares",
+    "tactics": ["lateral-movement"],
+    "description": "Adversaries may use valid accounts to interact with a remote network share using SMB.",
+    "required_observables": [
+      "EID 5140/5145 access to ADMIN$, C$, or IPC$ share, OR network flow to TCP/445 with EID 4624 LogonType 3",
+      "OR command line using net use / copy / psexec / smbclient to a remote UNC admin share (\\\\host\\ADMIN$ or C$)"
+    ],
+    "negative_indicators": [
+      "Normal local file access without UNC path, SMB TCP/445 traffic, or EID 5140/5145",
+      "Remote connection strictly over WinRM (5985/5986) or RDP (3389) with no SMB share evidence"
+    ]
+  },
+  "T1021.006": {
+    "technique_id": "T1021.006",
+    "name": "Remote Services: Windows Remote Management",
+    "tactics": ["lateral-movement"],
+    "description": "Adversaries may use valid accounts to interact with remote systems using WinRM.",
+    "required_observables": [
+      "Network connection to TCP/5985 or 5986, OR remote execution spawned by wsmprovhost.exe",
+      "OR PowerShell remoting cmdlets (Enter-PSSession, Invoke-Command -ComputerName, winrs)"
+    ],
+    "negative_indicators": [
+      "No wsmprovhost.exe parent/child process, no WinRM ports (5985/5986), and no PSRemoting/winrs commands"
+    ]
+  },
+  "T1046": {
+    "technique_id": "T1046",
+    "name": "Network Service Discovery",
+    "tactics": ["discovery"],
+    "description": "Adversaries may attempt to get a listing of services running on remote hosts.",
+    "required_observables": [
+      "Port-scanning tool execution (nmap, masscan, Test-NetConnection loop) OR rapid multi-port/multi-host connection attempts in firewall/network logs"
+    ],
+    "negative_indicators": [
+      "Single normal connection to one expected service port without scanning tool or multi-port sweep"
+    ]
+  },
+  "T1053.005": {
+    "technique_id": "T1053.005",
+    "name": "Scheduled Task/Job: Scheduled Task",
+    "tactics": ["execution", "persistence", "privilege-escalation"],
+    "description": "Adversaries may abuse the Windows Task Scheduler to perform task scheduling for initial or recurring execution.",
+    "required_observables": [
+      "Execution of schtasks.exe (/create, /change, /run) or Register-ScheduledTask PowerShell cmdlet",
+      "OR Windows Security EID 4698/4702 (scheduled task created/updated) or TaskScheduler Operational log"
+    ],
+    "negative_indicators": [
+      "No schtasks.exe, Register-ScheduledTask, taskeng/svchost task creation, or EID 4698/4702 in cited logs"
+    ]
+  },
+  "T1059": {
+    "technique_id": "T1059",
+    "name": "Command and Scripting Interpreter",
+    "tactics": ["execution"],
+    "description": "Adversaries may abuse command and script interpreters to execute commands, scripts, or binaries.",
+    "required_observables": [
+      "Process creation (Sysmon EID 1 or EID 4688) or script block log (EID 4104) showing a command/script interpreter executing commands or scripts"
+    ],
+    "negative_indicators": [
+      "Pure authentication or network flow log with no command or script interpreter execution"
+    ]
+  },
+  "T1059.001": {
+    "technique_id": "T1059.001",
+    "name": "Command and Scripting Interpreter: PowerShell",
+    "tactics": ["execution"],
+    "description": "Adversaries may abuse PowerShell commands and scripts for execution.",
+    "required_observables": [
+      "Process execution of powershell.exe or pwsh.exe (Sysmon EID 1 / EID 4688) OR PowerShell ScriptBlock EID 4104",
+      "Suspicious flags or payload (e.g. -EncodedCommand/-enc, -nop, -w hidden, IEX, DownloadString, FromBase64String)"
+    ],
+    "negative_indicators": [
+      "No powershell.exe, pwsh.exe, or EID 4104 present in cited logs",
+      "Command executed solely via cmd.exe without invoking PowerShell"
+    ]
+  },
+  "T1059.003": {
+    "technique_id": "T1059.003",
+    "name": "Command and Scripting Interpreter: Windows Command Shell",
+    "tactics": ["execution"],
+    "description": "Adversaries may abuse the Windows command shell for execution.",
+    "required_observables": [
+      "Process creation of cmd.exe (Sysmon EID 1 / EID 4688) with command-line arguments (/c, /k, batch script)"
+    ],
+    "negative_indicators": [
+      "No cmd.exe process execution in cited evidence"
+    ]
+  },
+  "T1071.001": {
+    "technique_id": "T1071.001",
+    "name": "Application Layer Protocol: Web Protocols",
+    "tactics": ["command-and-control"],
+    "description": "Adversaries may communicate using application layer protocols associated with web traffic.",
+    "required_observables": [
+      "HTTP/HTTPS outbound network flow (TCP/80, 443, 8080, 8443) or web client request (curl, Invoke-WebRequest, WinHTTP) to suspicious/external C2 IP or domain"
+    ],
+    "negative_indicators": [
+      "No HTTP/HTTPS network flow or web request evidence in cited logs"
+    ]
+  },
+  "T1078": {
+    "technique_id": "T1078",
+    "name": "Valid Accounts",
+    "tactics": ["defense-evasion", "persistence", "privilege-escalation", "initial-access"],
+    "description": "Adversaries may obtain and abuse credentials of existing accounts as a means of gaining access.",
+    "required_observables": [
+      "Successful logon (EID 4624) using an existing domain/local account in an anomalous context (unusual source IP, off-hours, post-brute-force, or lateral pivot)"
+    ],
+    "negative_indicators": [
+      "Only failed logons (EID 4625) with no successful authentication",
+      "Standard expected interactive logon with no anomalous source or follow-on activity"
+    ]
+  },
+  "T1087.002": {
+    "technique_id": "T1087.002",
+    "name": "Account Discovery: Domain Account",
+    "tactics": ["discovery"],
+    "description": "Adversaries may attempt to get a listing of domain accounts.",
+    "required_observables": [
+      "Execution of domain enumeration commands (net user /domain, net group \"Domain Admins\" /domain, nltest, Get-ADUser, dsquery, ldapsearch)"
+    ],
+    "negative_indicators": [
+      "Local-only user check without /domain flag or AD/LDAP query",
+      "No discovery command or LDAP query present in cited evidence"
+    ]
+  },
+  "T1098": {
+    "technique_id": "T1098",
+    "name": "Account Manipulation",
+    "tactics": ["persistence", "privilege-escalation"],
+    "description": "Adversaries may manipulate accounts to maintain and/or elevate access to victim systems.",
+    "required_observables": [
+      "Windows Security EID 4728/4732/4756 (member added to privileged group) or EID 4738 (user account changed)",
+      "OR command line modifying group membership or privileges (net localgroup Administrators /add, net group \"Domain Admins\" /add, Add-ADGroupMember)"
+    ],
+    "negative_indicators": [
+      "Read-only account enumeration (net user, whoami) without modifying account permissions or group membership"
+    ]
+  },
+  "T1105": {
+    "technique_id": "T1105",
+    "name": "Ingress Tool Transfer",
+    "tactics": ["command-and-control"],
+    "description": "Adversaries may transfer tools or other files from an external system into a compromised environment.",
+    "required_observables": [
+      "Download command or utility (certutil -urlcache, bitsadmin, curl, wget, Invoke-WebRequest, DownloadFile) fetching a remote payload",
+      "OR file creation (Sysmon EID 11) immediately correlated with an inbound/outbound remote transfer"
+    ],
+    "negative_indicators": [
+      "Local file copy or execution with no remote URL, external IP, or transfer utility"
+    ]
+  },
+  "T1110": {
+    "technique_id": "T1110",
+    "name": "Brute Force",
+    "tactics": ["credential-access"],
+    "description": "Adversaries may use brute force techniques to gain access to accounts when passwords are unknown.",
+    "required_observables": [
+      "Multiple failed authentication events (EID 4625 or 4776, typically >=5) from the same source.ip within a short window",
+      "OR failed logon(s) (4625) followed by a successful logon (4624) from the same source.ip"
+    ],
+    "negative_indicators": [
+      "No failed logon events (EID 4625/4776) in cited logs",
+      "Single isolated typo/failed logon with no burst or threshold alert"
+    ]
+  },
+  "T1110.001": {
+    "technique_id": "T1110.001",
+    "name": "Brute Force: Password Guessing",
+    "tactics": ["credential-access"],
+    "description": "Adversaries with no prior knowledge of legitimate credentials may guess passwords to attempt access.",
+    "required_observables": [
+      "Repeated failed logon events (EID 4625/4776) targeting one or a few specific accounts from the same source.ip",
+      "Optional subsequent successful logon (EID 4624) from the same source.ip"
+    ],
+    "negative_indicators": [
+      "No failed logon events (EID 4625/4776) in cited evidence"
+    ]
+  },
+  "T1204.002": {
+    "technique_id": "T1204.002",
+    "name": "User Execution: Malicious File",
+    "tactics": ["execution"],
+    "description": "An adversary may rely upon a user opening a malicious file in order to gain execution.",
+    "required_observables": [
+      "Suspicious child process (powershell.exe, cmd.exe, wscript.exe, mshta.exe) spawned by a user-facing application (winword.exe, excel.exe, outlook.exe, explorer.exe, browser)",
+      "OR user execution of an untrusted binary/script from Downloads, Temp, or AppData"
+    ],
+    "negative_indicators": [
+      "Headless remote service execution (wsmprovhost.exe, services.exe) without user-initiated file opening"
+    ]
+  },
+  "T1543.003": {
+    "technique_id": "T1543.003",
+    "name": "Create or Modify System Process: Windows Service",
+    "tactics": ["persistence", "privilege-escalation"],
+    "description": "Adversaries may create or modify Windows services to repeatedly execute malicious payloads as part of persistence.",
+    "required_observables": [
+      "Windows System EID 7045 (new service installed) or Security EID 4697",
+      "OR sc.exe create/config, New-Service, or registry modification under HKLM\\SYSTEM\\CurrentControlSet\\Services"
+    ],
+    "negative_indicators": [
+      "No service installation/modification event (7045/4697) and no sc.exe/New-Service/Services registry change"
+    ]
+  },
+  "T1547.001": {
+    "technique_id": "T1547.001",
+    "name": "Boot or Logon Autostart Execution: Registry Run Keys / Startup Folder",
+    "tactics": ["persistence", "privilege-escalation"],
+    "description": "Adversaries may achieve persistence by adding a program to a startup folder or referencing it with a Registry run key.",
+    "required_observables": [
+      "Registry write (Sysmon EID 13 or reg.exe add) to CurrentVersion\\Run or RunOnce keys",
+      "OR file creation (Sysmon EID 11) inside a Windows Startup folder"
+    ],
+    "negative_indicators": [
+      "No registry Run/RunOnce modification and no Startup folder file creation in cited logs"
+    ]
+  },
+  "T1558.003": {
+    "technique_id": "T1558.003",
+    "name": "Steal or Forge Kerberos Tickets: Kerberoasting",
+    "tactics": ["credential-access"],
+    "description": "Adversaries may abuse a valid Kerberos ticket-granting ticket (TGT) or sniff network traffic to obtain a ticket-granting service (TGS) ticket that may be vulnerable to Brute Force.",
+    "required_observables": [
+      "Windows Security EID 4769 (Kerberos Service Ticket request) with RC4 encryption (0x17) for a non-machine service account SPN",
+      "OR Kerberoasting tool execution (Rubeus kerberoast, Invoke-Kerberoast, GetUserSPNs.py)"
+    ],
+    "negative_indicators": [
+      "Standard AES (0x12) TGS request for krbtgt or machine account ($) with no Kerberoasting tool",
+      "No EID 4769 or Kerberos SPN ticket request in cited evidence"
+    ]
+  },
+  "T1569.002": {
+    "technique_id": "T1569.002",
+    "name": "System Services: Service Execution",
+    "tactics": ["execution"],
+    "description": "Adversaries may abuse the Windows service control manager to execute malicious commands or payloads.",
+    "required_observables": [
+      "Execution via services.exe parent process, sc.exe start, net start, or PsExec/PSEXESVC service execution",
+      "OR EID 7045/4697 followed by service binary execution"
+    ],
+    "negative_indicators": [
+      "No services.exe parent, sc.exe/net start command, or service execution artifact in cited evidence"
+    ]
+  }
+}

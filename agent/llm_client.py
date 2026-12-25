@@ -1,0 +1,654 @@
+"""Pure-Python 3-Profile LLM Router (local / api / hybrid) with Mock Mode & K1 JSONL audit logs."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import time
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+import httpx
+
+from config.loader import load_dotenv, load_settings
+
+VALID_PROFILES: frozenset[str] = frozenset({"local", "api", "hybrid"})
+VALID_PROVIDERS: frozenset[str] = frozenset({"ollama", "openai_compat", "gemini"})
+DEFAULT_OLLAMA_URL = "http://127.0.0.1:11434"
+DEFAULT_OPENAI_URL = "https://api.openai.com/v1"
+DEFAULT_GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta"
+
+_THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.IGNORECASE | re.DOTALL)
+_CODE_FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)\s*```", re.IGNORECASE | re.DOTALL)
+
+
+def _parse_bool(value: str | bool | None, default: bool = True) -> bool:
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return default
+    return value.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _estimate_tokens(payload: Any) -> int:
+    text = payload if isinstance(payload, str) else json.dumps(payload, ensure_ascii=False)
+    return max(1, len(text) // 4)
+
+
+def _env_nonempty(key: str) -> str | None:
+    val = os.getenv(key)
+    if val is None:
+        return None
+    stripped = val.strip()
+    return stripped if stripped else None
+
+
+def extract_clean_json(text: str) -> str:
+    """Strip <think>...</think> blocks, markdown code fences, and extract balanced JSON text."""
+    cleaned = _THINK_BLOCK_RE.sub("", text).strip()
+    # Handle unclosed leading <think> tag if model truncated thinking tag
+    if "</think>" in cleaned.lower():
+        idx = cleaned.lower().rfind("</think>")
+        cleaned = cleaned[idx + len("</think>") :].strip()
+
+    fence_match = _CODE_FENCE_RE.search(cleaned)
+    if fence_match:
+        cleaned = fence_match.group(1).strip()
+
+    # If already clean JSON starting with { or [, try directly first
+    if cleaned.startswith("{") or cleaned.startswith("["):
+        try:
+            json.loads(cleaned)
+            return cleaned
+        except json.JSONDecodeError:
+            pass
+
+    # Extract first balanced JSON object/array respecting string literals & escapes
+    start_idx = -1
+    open_ch = ""
+    close_ch = ""
+    for i, ch in enumerate(cleaned):
+        if ch in "{[":
+            start_idx = i
+            open_ch = ch
+            close_ch = "}" if ch == "{" else "]"
+            break
+
+    if start_idx == -1:
+        return cleaned
+
+    depth = 0
+    in_string = False
+    escape = False
+    for i in range(start_idx, len(cleaned)):
+        ch = cleaned[i]
+        if in_string:
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch == open_ch:
+            depth += 1
+        elif ch == close_ch:
+            depth -= 1
+            if depth == 0:
+                return cleaned[start_idx : i + 1].strip()
+
+    return cleaned[start_idx:].strip()
+
+
+def inline_json_schema(schema: dict[str, Any]) -> dict[str, Any]:
+    """Recursively inline all JSON Schema $ref pointers from $defs/definitions and remove $defs."""
+    defs: dict[str, Any] = {}
+    if isinstance(schema.get("$defs"), dict):
+        defs.update(schema["$defs"])
+    if isinstance(schema.get("definitions"), dict):
+        defs.update(schema["definitions"])
+
+    def _resolve(node: Any, seen_refs: frozenset[str]) -> Any:
+        if isinstance(node, list):
+            return [_resolve(item, seen_refs) for item in node]
+        if not isinstance(node, dict):
+            return node
+
+        if "$ref" in node and isinstance(node["$ref"], str):
+            ref_str = node["$ref"]
+            ref_name = ref_str.rsplit("/", 1)[-1]
+            if ref_name in defs and ref_name not in seen_refs:
+                target = _resolve(defs[ref_name], seen_refs | {ref_name})
+                if isinstance(target, dict):
+                    merged = dict(target)
+                    for k, v in node.items():
+                        if k != "$ref":
+                            merged[k] = _resolve(v, seen_refs)
+                    return merged
+                return target
+
+        out: dict[str, Any] = {}
+        for k, v in node.items():
+            if k in {"$defs", "definitions"}:
+                continue
+            out[k] = _resolve(v, seen_refs)
+        return out
+
+    resolved = _resolve(schema, frozenset())
+    return resolved if isinstance(resolved, dict) else dict(schema)
+
+
+def parse_llm_json(raw_content: Any) -> dict[str, Any]:
+    """Parse raw LLM content (dict or str with think/fence noise) into a JSON object dict."""
+    if isinstance(raw_content, dict):
+        return raw_content
+    if not isinstance(raw_content, str):
+        raise ValueError(f"Unexpected LLM message content type: {type(raw_content).__name__}")
+    cleaned = extract_clean_json(raw_content)
+    parsed = json.loads(cleaned)
+    if not isinstance(parsed, dict):
+        raise ValueError("LLM JSON response must decode to a JSON object")
+    return parsed
+
+
+@dataclass(frozen=True)
+class RouteTarget:
+    """Resolved backend target for a single LLM invocation."""
+
+    profile: str
+    provider: str
+    model: str
+    base_url: str
+    api_key: str | None = None
+
+
+class OllamaLLMClient:
+    """3-profile LLM Router (local/api/hybrid) with full backward compatibility for OllamaLLMClient."""
+
+    def __init__(
+        self,
+        base_url: str | None = None,
+        mock_mode: bool | None = None,
+        timeout_sec: float | None = None,
+        log_dir: str | Path | None = None,
+        env_path: str | Path | None = None,
+        llm_profile: str | None = None,
+        num_ctx: int | None = None,
+        transport: httpx.BaseTransport | None = None,
+    ) -> None:
+        load_dotenv(env_path=env_path, override=False)
+
+        self.base_url: str = (
+            base_url if base_url is not None else os.getenv("OLLAMA_BASE_URL", DEFAULT_OLLAMA_URL)
+        ).rstrip("/")
+        self.mock_mode: bool = (
+            mock_mode
+            if mock_mode is not None
+            else _parse_bool(os.getenv("LLM_MOCK_MODE"), default=True)
+        )
+        self.llm_profile: str = (
+            (llm_profile if llm_profile is not None else os.getenv("LLM_PROFILE", "local"))
+            .strip()
+            .lower()
+        )
+        if self.llm_profile not in VALID_PROFILES:
+            raise ValueError(
+                f"Invalid LLM_PROFILE={self.llm_profile!r}; expected one of {sorted(VALID_PROFILES)}"
+            )
+        self.timeout_sec: float = (
+            float(timeout_sec)
+            if timeout_sec is not None
+            else float(os.getenv("LLM_TIMEOUT_SEC", "240"))
+        )
+        env_num_ctx = _env_nonempty("OLLAMA_NUM_CTX")
+        self.num_ctx: int | None = (
+            int(num_ctx)
+            if num_ctx is not None
+            else (int(env_num_ctx) if env_num_ctx is not None else None)
+        )
+        cfg = load_settings()
+        self.num_predict_by_role: dict[str, int] = {
+            "agent": int(_env_nonempty("OLLAMA_NUM_PREDICT_AGENT") or cfg.ollama_num_predict_agent),
+            "verifier": int(
+                _env_nonempty("OLLAMA_NUM_PREDICT_VERIFIER") or cfg.ollama_num_predict_verifier
+            ),
+            "triage": int(
+                _env_nonempty("OLLAMA_NUM_PREDICT_TRIAGE") or cfg.ollama_num_predict_triage
+            ),
+        }
+        self.transport: httpx.BaseTransport | None = transport
+        self._http_client: httpx.Client | None = None
+
+        resolved_log_dir = log_dir if log_dir is not None else os.getenv("LOG_DIR", "logs")
+        self.log_dir: Path = Path(resolved_log_dir)
+        self.log_file: Path = self.log_dir / "llm_calls.jsonl"
+
+    def __enter__(self) -> OllamaLLMClient:
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
+
+    def close(self) -> None:
+        """Close the persistent Keep-Alive httpx.Client if open."""
+        if self._http_client is not None:
+            if hasattr(self._http_client, "close"):
+                self._http_client.close()
+            self._http_client = None
+
+    def resolve_num_predict(self, *, role: str, override: int | None = None) -> int:
+        if override is not None:
+            return int(override)
+        return self.num_predict_by_role.get(role.strip().lower(), self.num_predict_by_role["agent"])
+
+    def resolve_route(self, *, role: str, model: str | None = None) -> RouteTarget:
+        """Resolve (provider, model, base_url, api_key) for a role under active LLM_PROFILE."""
+        role_key = role.strip().upper() if role else "AGENT"
+        if role_key not in {"AGENT", "VERIFIER", "TRIAGE"}:
+            role_key = "AGENT"
+
+        profile = self.llm_profile
+        prefix = profile.upper()  # LOCAL | API | HYBRID
+
+        if profile == "local":
+            provider = "ollama"
+        elif profile == "api":
+            provider = (_env_nonempty(f"API_{role_key}_PROVIDER") or "openai_compat").lower()
+        else:  # hybrid
+            provider = (_env_nonempty(f"HYBRID_{role_key}_PROVIDER") or "ollama").lower()
+
+        if provider not in VALID_PROVIDERS:
+            raise ValueError(
+                f"Unsupported provider {provider!r} for profile={profile}, role={role_key}. "
+                f"Expected one of {sorted(VALID_PROVIDERS)}."
+            )
+
+        # Model precedence: profile+role env -> passed model arg -> legacy role env -> default
+        profile_model = _env_nonempty(f"{prefix}_{role_key}_MODEL")
+        legacy_model = _env_nonempty(f"{role_key}_MODEL") or _env_nonempty("AGENT_MODEL")
+        resolved_model = profile_model or (model.strip() if model else None) or legacy_model or "qwen3.6:35b-a3b"
+
+        # Base URL & API key with optional per-role overrides
+        role_base_url = _env_nonempty(f"{prefix}_{role_key}_BASE_URL")
+        role_api_key = _env_nonempty(f"{prefix}_{role_key}_API_KEY")
+
+        if provider == "ollama":
+            base_url = (role_base_url or self.base_url or DEFAULT_OLLAMA_URL).rstrip("/")
+            api_key = role_api_key
+        elif provider == "openai_compat":
+            base_url = (
+                role_base_url or _env_nonempty("OPENAI_BASE_URL") or DEFAULT_OPENAI_URL
+            ).rstrip("/")
+            api_key = role_api_key or _env_nonempty("OPENAI_API_KEY")
+        else:  # gemini
+            base_url = (
+                role_base_url or _env_nonempty("GEMINI_BASE_URL") or DEFAULT_GEMINI_URL
+            ).rstrip("/")
+            api_key = role_api_key or _env_nonempty("GEMINI_API_KEY")
+
+        return RouteTarget(
+            profile=profile,
+            provider=provider,
+            model=resolved_model,
+            base_url=base_url,
+            api_key=api_key,
+        )
+
+    def _get_http_client(self) -> httpx.Client:
+        """Return a persistent httpx.Client instance for HTTP Keep-Alive connection pooling."""
+        if self._http_client is None or getattr(self._http_client, "is_closed", False):
+            if self.transport is not None:
+                self._http_client = httpx.Client(
+                    timeout=self.timeout_sec,
+                    transport=self.transport,
+                )
+            else:
+                self._http_client = httpx.Client(timeout=self.timeout_sec)
+        return self._http_client
+
+    def chat(
+        self,
+        model: str | None = None,
+        messages: list[dict[str, Any]] | None = None,
+        temperature: float = 0.0,
+        json_schema: dict[str, Any] | None = None,
+        think: bool = False,
+        role: str = "agent",
+        cache_hit: bool = False,
+        votes: int | None = None,
+        expect_json: bool = True,
+        num_predict: int | None = None,
+    ) -> dict[str, Any]:
+        """Route a chat request to Mock or active backend (ollama / openai_compat / gemini)."""
+        msg_list = list(messages or [])
+        resolved_num_predict = self.resolve_num_predict(role=role, override=num_predict)
+        start = time.perf_counter()
+
+        if self.mock_mode:
+            provider = "mock"
+            resolved_model = model or _env_nonempty("AGENT_MODEL") or "mock-model"
+            result = self._build_mock_response(role=role, messages=msg_list)
+            prompt_tokens = _estimate_tokens(msg_list)
+            completion_tokens = _estimate_tokens(result)
+        else:
+            route = self.resolve_route(role=role, model=model)
+            provider = route.provider
+            resolved_model = route.model
+            if provider == "ollama":
+                result, prompt_tokens, completion_tokens = self._call_ollama(
+                    route=route,
+                    messages=msg_list,
+                    temperature=temperature,
+                    json_schema=json_schema,
+                    think=think,
+                    expect_json=expect_json,
+                    num_predict=resolved_num_predict,
+                )
+            elif provider == "openai_compat":
+                result, prompt_tokens, completion_tokens = self._call_openai_compat(
+                    route=route,
+                    messages=msg_list,
+                    temperature=temperature,
+                    expect_json=expect_json,
+                    num_predict=resolved_num_predict,
+                )
+            else:
+                result, prompt_tokens, completion_tokens = self._call_gemini(
+                    route=route,
+                    messages=msg_list,
+                    temperature=temperature,
+                    expect_json=expect_json,
+                    num_predict=resolved_num_predict,
+                )
+
+        latency_ms = round((time.perf_counter() - start) * 1000.0, 2)
+        self._append_log(
+            role=role,
+            model=resolved_model,
+            temperature=temperature,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            latency_ms=latency_ms,
+            mock_mode=self.mock_mode,
+            llm_profile=self.llm_profile,
+            provider=provider,
+            num_predict=resolved_num_predict,
+            response=result,
+            params={"think": think, "has_json_schema": json_schema is not None},
+            cache_hit=cache_hit,
+            votes=votes,
+        )
+        return result
+
+    def _call_ollama(
+        self,
+        *,
+        route: RouteTarget,
+        messages: list[dict[str, Any]],
+        temperature: float,
+        json_schema: dict[str, Any] | None,
+        think: bool,
+        expect_json: bool,
+        num_predict: int,
+    ) -> tuple[dict[str, Any], int, int]:
+        options: dict[str, Any] = {
+            "temperature": temperature,
+            "num_predict": num_predict,
+        }
+        if self.num_ctx is not None:
+            options["num_ctx"] = self.num_ctx
+
+        resolved_format: Any
+        if isinstance(json_schema, dict):
+            resolved_format = inline_json_schema(json_schema)
+        elif expect_json:
+            resolved_format = "json"
+        else:
+            resolved_format = None
+
+        payload: dict[str, Any] = {
+            "model": route.model,
+            "messages": messages,
+            "stream": False,
+            "think": think,
+            "format": resolved_format,
+            "options": options,
+        }
+        if payload["format"] is None:
+            payload.pop("format")
+
+        url = f"{route.base_url}/api/chat"
+        client = self._get_http_client()
+        response = client.post(url, json=payload)
+        response.raise_for_status()
+        data = response.json()
+
+        raw_content = data.get("message", {}).get("content", "")
+        parsed = parse_llm_json(raw_content)
+        prompt_tokens = int(data.get("prompt_eval_count") or _estimate_tokens(messages))
+        completion_tokens = int(data.get("eval_count") or _estimate_tokens(parsed))
+        return parsed, prompt_tokens, completion_tokens
+
+    def _call_openai_compat(
+        self,
+        *,
+        route: RouteTarget,
+        messages: list[dict[str, Any]],
+        temperature: float,
+        expect_json: bool,
+        num_predict: int,
+    ) -> tuple[dict[str, Any], int, int]:
+        if not route.api_key:
+            raise ValueError(
+                f"Missing API key for openai_compat provider (profile={route.profile}, model={route.model})"
+            )
+
+        payload: dict[str, Any] = {
+            "model": route.model,
+            "messages": messages,
+            "temperature": temperature,
+            "max_tokens": num_predict,
+        }
+        if expect_json:
+            payload["response_format"] = {"type": "json_object"}
+
+        url = f"{route.base_url}/chat/completions"
+        headers = {"Authorization": f"Bearer {route.api_key}", "Content-Type": "application/json"}
+        client = self._get_http_client()
+        response = client.post(url, json=payload, headers=headers)
+        response.raise_for_status()
+        data = response.json()
+
+        choices = data.get("choices") or []
+        raw_content = choices[0].get("message", {}).get("content", "") if choices else ""
+        parsed = parse_llm_json(raw_content)
+
+        usage = data.get("usage") or {}
+        prompt_tokens = int(usage.get("prompt_tokens") or _estimate_tokens(messages))
+        completion_tokens = int(usage.get("completion_tokens") or _estimate_tokens(parsed))
+        return parsed, prompt_tokens, completion_tokens
+
+    def _call_gemini(
+        self,
+        *,
+        route: RouteTarget,
+        messages: list[dict[str, Any]],
+        temperature: float,
+        expect_json: bool,
+        num_predict: int,
+    ) -> tuple[dict[str, Any], int, int]:
+        if not route.api_key:
+            raise ValueError(
+                f"Missing API key for gemini provider (profile={route.profile}, model={route.model})"
+            )
+
+        system_parts: list[dict[str, str]] = []
+        contents: list[dict[str, Any]] = []
+        for msg in messages:
+            msg_role = str(msg.get("role", "user")).lower()
+            text = str(msg.get("content", ""))
+            if msg_role == "system":
+                system_parts.append({"text": text})
+            else:
+                gem_role = "model" if msg_role == "assistant" else "user"
+                contents.append({"role": gem_role, "parts": [{"text": text}]})
+
+        gen_cfg: dict[str, Any] = {
+            "temperature": temperature,
+            "maxOutputTokens": num_predict,
+        }
+        if expect_json:
+            gen_cfg["responseMimeType"] = "application/json"
+
+        payload: dict[str, Any] = {
+            "contents": contents or [{"role": "user", "parts": [{"text": ""}]}],
+            "generationConfig": gen_cfg,
+        }
+        if system_parts:
+            payload["systemInstruction"] = {"parts": system_parts}
+
+        url = f"{route.base_url}/models/{route.model}:generateContent"
+        headers = {"x-goog-api-key": route.api_key, "Content-Type": "application/json"}
+        client = self._get_http_client()
+        response = client.post(url, json=payload, headers=headers)
+        response.raise_for_status()
+        data = response.json()
+
+        candidates = data.get("candidates") or []
+        parts = candidates[0].get("content", {}).get("parts", []) if candidates else []
+        raw_content = "".join(str(p.get("text", "")) for p in parts if isinstance(p, dict))
+        parsed = parse_llm_json(raw_content)
+
+        usage = data.get("usageMetadata") or {}
+        prompt_tokens = int(usage.get("promptTokenCount") or _estimate_tokens(messages))
+        completion_tokens = int(usage.get("candidatesTokenCount") or _estimate_tokens(parsed))
+        return parsed, prompt_tokens, completion_tokens
+
+    def _build_mock_response(
+        self,
+        role: str,
+        messages: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        """Generate structured mock JSON compatible with Phase 1-5 contracts."""
+        user_prompt = " ".join(
+            str(m.get("content", "")) for m in messages if m.get("role") == "user"
+        ).lower()
+
+        if role == "agent":
+            return {
+                "status": "final",
+                "tool_calls": [],
+                "claims": [
+                    {
+                        "claim_id": "C-MOCK-001",
+                        "type": "fact",
+                        "subtype": "process_execution",
+                        "text": "Mock finding: powershell.exe executed encoded command on ws01.",
+                        "fields": {
+                            "host.name": "ws01",
+                            "process.name": "powershell.exe",
+                            "user.name": "j.doe",
+                        },
+                        "evidence": [
+                            {
+                                "index": "logs-endpoint.events.process-default",
+                                "log_id": "mock-log-001",
+                                "quotes": {
+                                    "host.name": "ws01",
+                                    "process.name": "powershell.exe",
+                                },
+                            }
+                        ],
+                        "verification": {},
+                    }
+                ],
+                "summary": "Mock agent investigation completed without external LLM call.",
+            }
+
+        if role == "verifier":
+            is_contradicted = "contradict" in user_prompt
+            label = "contradicted" if is_contradicted else "supported"
+            return {
+                "label": label,
+                "confidence": "high",
+                "confidence_level": "high",
+                "reason": (
+                    "Mock verifier detected contradiction in prompt context."
+                    if is_contradicted
+                    else "Mock verifier confirmed claim matches provided evidence."
+                ),
+                "actual_values": {},
+            }
+
+        if role == "triage":
+            return {
+                "severity": "high",
+                "summary": "Mock triage summary for correlated attack chain.",
+                "unverified_claims": [],
+                "recommended_actions": [
+                    {
+                        "action_id": "ACT-MOCK-001",
+                        "type": "isolate_host",
+                        "tier": 2,
+                        "target": "ws01",
+                        "based_on": ["C-MOCK-001"],
+                        "requires_approval": True,
+                        "status": "pending_analyst",
+                    }
+                ],
+            }
+
+        return {
+            "role": role,
+            "status": "ok",
+            "mock": True,
+        }
+
+    def _append_log(
+        self,
+        *,
+        role: str,
+        model: str,
+        temperature: float,
+        prompt_tokens: int,
+        completion_tokens: int,
+        latency_ms: float,
+        mock_mode: bool,
+        llm_profile: str,
+        provider: str,
+        num_predict: int,
+        response: dict[str, Any],
+        params: dict[str, Any],
+        cache_hit: bool,
+        votes: int | None,
+    ) -> None:
+        self.log_dir.mkdir(parents=True, exist_ok=True)
+        serialized = json.dumps(response, ensure_ascii=False)
+        record = {
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "role": role,
+            "model": model,
+            "llm_profile": llm_profile,
+            "provider": provider,
+            "temperature": temperature,
+            "num_predict": num_predict,
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "latency_ms": latency_ms,
+            "mock_mode": mock_mode,
+            "response_preview": serialized[:300],
+            "params": params,
+            "cache_hit": cache_hit,
+            "votes": votes,
+        }
+        with self.log_file.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+
+# Alias for clarity when importing as a multi-provider router
+LLMRouterClient = OllamaLLMClient

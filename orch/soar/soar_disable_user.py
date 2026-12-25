@@ -1,0 +1,149 @@
+"""SOAR AD Account Containment Executor (Tier 3 disable_user + Rollback via WinRM HTTPS 5986)."""
+
+from __future__ import annotations
+
+import os
+import re
+from datetime import datetime, timezone
+from typing import Any
+
+from collectors.alert_reader import normalize_user_name
+from config.loader import load_dotenv
+from orch.soar.soar_block import SOARPolicyError
+
+PROTECTED_ACCOUNTS: frozenset[str] = frozenset(
+    {
+        "administrator",
+        "adm.it",
+        "krbtgt",
+        "guest",
+        "svc_soar",
+        "svc_sql",
+        "svc_backup",
+    }
+)
+
+ALLOWED_USER_OU = "OU=Users,OU=Lab,DC=soclab,DC=internal"
+_SAFE_SAM_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+
+
+def _is_mock_mode(mock_mode: bool | None) -> bool:
+    if mock_mode is not None:
+        return mock_mode
+    load_dotenv(override=False)
+    return os.getenv("SOAR_MOCK_MODE", "true").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def validate_disable_user_target(username: str, *, user_dn: str | None = None) -> str:
+    """Hard-block protected AD accounts and any user outside OU=Users,OU=Lab,DC=soclab,DC=internal."""
+    norm = normalize_user_name(username)
+    if not norm or not _SAFE_SAM_RE.fullmatch(norm):
+        raise SOARPolicyError(f"Invalid AD username for disable_user: {username!r}")
+
+    if norm in PROTECTED_ACCOUNTS:
+        raise SOARPolicyError(
+            f"Blocked by SOAR safety policy: '{norm}' is a protected Active Directory account."
+        )
+
+    if user_dn is not None:
+        dn_clean = user_dn.strip()
+        if not dn_clean.lower().endswith(f",{ALLOWED_USER_OU.lower()}"):
+            raise SOARPolicyError(
+                f"Blocked by SOAR safety policy: DN '{dn_clean}' is outside allowed OU '{ALLOWED_USER_OU}'."
+            )
+
+    return norm
+
+
+def _run_winrm_powershell(ps_script: str) -> dict[str, Any]:
+    """Lazy-import winrm only when executing live WinRM HTTPS (5986) against DC01."""
+    import winrm  # type: ignore[import-not-found]
+
+    endpoint = os.getenv("DC01_WINRM_URL", "https://10.10.10.10:5986/wsman")
+    winrm_user = os.getenv("DC01_WINRM_USER", "")
+    winrm_pass = os.getenv("DC01_WINRM_PASSWORD", "")
+    ca_cert = os.getenv("DC01_WINRM_CERT", "dc01-winrm.pem")
+
+    if not winrm_user or not winrm_pass:
+        raise ValueError("DC01_WINRM_USER and DC01_WINRM_PASSWORD must be set when SOAR_MOCK_MODE=false")
+
+    session = winrm.Session(
+        endpoint,
+        auth=(winrm_user, winrm_pass),
+        transport="ntlm",
+        server_cert_validation="validate",
+        ca_trust_path=ca_cert,
+    )
+    res = session.run_ps(ps_script)
+    if res.status_code != 0:
+        raise RuntimeError(f"WinRM PowerShell failed ({res.status_code}): {res.std_err.decode('utf-8', 'ignore')}")
+    return {
+        "stdout": res.std_out.decode("utf-8", "ignore").strip(),
+        "status_code": res.status_code,
+    }
+
+
+def execute_disable_user(
+    username: str,
+    *,
+    user_dn: str | None = None,
+    mock_mode: bool | None = None,
+) -> dict[str, Any]:
+    """Tier 3: Disable AD account via DC01 WinRM HTTPS 5986 (or mock)."""
+    norm_user = validate_disable_user_target(username, user_dn=user_dn)
+    use_mock = _is_mock_mode(mock_mode)
+
+    if use_mock:
+        details = {
+            "message": f"[MOCK] AD account '{norm_user}' disabled in {ALLOWED_USER_OU} via WinRM:5986",
+            "cert": "dc01-winrm.pem",
+        }
+    else:
+        ps = (
+            f"$u = Get-ADUser -Identity '{norm_user}' -SearchBase '{ALLOWED_USER_OU}' -ErrorAction Stop; "
+            f"Disable-ADAccount -Identity $u -Confirm:$false"
+        )
+        details = _run_winrm_powershell(ps)
+
+    return {
+        "action": "disable_user",
+        "tier": 3,
+        "target": norm_user,
+        "status": "executed",
+        "mock_mode": use_mock,
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "details": details,
+    }
+
+
+def rollback_disable_user(
+    username: str,
+    *,
+    user_dn: str | None = None,
+    mock_mode: bool | None = None,
+) -> dict[str, Any]:
+    """Rollback Tier 3 disable_user via DC01 WinRM HTTPS 5986 (or mock)."""
+    norm_user = validate_disable_user_target(username, user_dn=user_dn)
+    use_mock = _is_mock_mode(mock_mode)
+
+    if use_mock:
+        details = {
+            "message": f"[MOCK] AD account '{norm_user}' re-enabled in {ALLOWED_USER_OU} via WinRM:5986",
+            "cert": "dc01-winrm.pem",
+        }
+    else:
+        ps = (
+            f"$u = Get-ADUser -Identity '{norm_user}' -SearchBase '{ALLOWED_USER_OU}' -ErrorAction Stop; "
+            f"Enable-ADAccount -Identity $u -Confirm:$false"
+        )
+        details = _run_winrm_powershell(ps)
+
+    return {
+        "action": "rollback_disable_user",
+        "tier": 3,
+        "target": norm_user,
+        "status": "rolled_back",
+        "mock_mode": use_mock,
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "details": details,
+    }

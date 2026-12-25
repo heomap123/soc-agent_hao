@@ -1,0 +1,78 @@
+{
+  "evidence_ref": {
+    "index": "logs-endpoint.events.process-default",
+    "log_id": "evt-2026-0001",
+    "quotes": {
+      "host.name": "ws01",
+      "process.name": "powershell.exe",
+      "user.name": "j.doe"
+    }
+  },
+  "claim": {
+    "claim_id": "C-001",
+    "type": "fact",
+    "subtype": "process_execution",
+    "text": "powershell.exe executed on ws01 under user j.doe",
+    "fields": {
+      "host.name": "ws01",
+      "process.name": "powershell.exe",
+      "user.name": "j.doe"
+    },
+    "evidence": [
+      {
+        "index": "logs-endpoint.events.process-default",
+        "log_id": "evt-2026-0001",
+        "quotes": {
+          "host.name": "ws01",
+          "process.name": "powershell.exe"
+        }
+      }
+    ]
+  },
+  "candidate_link": {
+    "link_id": "L-001",
+    "from_alert": "ALT-001",
+    "to_alert": "ALT-002",
+    "strength": "strong",
+    "basis": ["cross_host_logon_within_t_login"],
+    "adjustments": [],
+    "entities": {
+      "user.name": "j.doe",
+      "source.host": "ws01",
+      "destination.host": "srv01"
+    },
+    "evidence": ["evt-2026-0001", "evt-2026-0002"]
+  },
+  "normalized_alert": {
+    "alert_id": "ALT-001",
+    "rule_name": "Suspicious PowerShell Encoded Command",
+    "rule_type": "query",
+    "mitre_techniques": ["T1059.001"],
+    "timestamp_utc": "2026-12-24T08:00:00Z",
+    "entities": {
+      "host.name": "ws01",
+      "user.name": "j.doe",
+      "source.ip": "10.10.20.11"
+    },
+    "evidence_resolution": {
+      "status": "resolved",
+      "log_ids": ["evt-2026-0001"]
+    }
+  },
+  "repair_message": {
+    "claim_id": "C-001",
+    "label": "contradicted",
+    "reason": "Quoted process.name does not match underlying log value.",
+    "actual_values": {
+      "process.name": "cmd.exe"
+    },
+    "allowed": ["update_claim", "withdraw_claim"]
+  },
+  "action_proposal": {
+    "action_id": "ACT-001",
+    "type": "isolate_host",
+    "tier": 2,
+    "target": "ws01",
+    "based_on": ["C-001"]
+  }
+}

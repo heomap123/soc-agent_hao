@@ -1,0 +1,18 @@
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Environment & secrets
+.env
+*.pem
+*.crt
+*.key
+
+# Runtime logs, databases & private blind mapping
+logs/
+*.db
+*.db-wal
+*.db-shm
+blind_key_map_private.jsonl
