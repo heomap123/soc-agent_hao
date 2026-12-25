@@ -1,7 +1,7 @@
 # PROJECT MASTER — `soc-agent` (IAP491 — FPTU — Nhóm 05)
 
-> **Vai trò tài liệu:** Chuẩn định hướng tổng thể của dự án `soc-agent` từ mốc V2 trở đi.  
-> **Nguồn đối chiếu:** `docs/project-evolution/handoffs/PROJECT_HANDOFF_CONTEXT_V2.md` và mã nguồn hiện hành tại `d:/soc-agent/`.
+> **Vai trò tài liệu:** Chuẩn định hướng tổng thể của dự án `soc-agent` từ mốc V2 → V4 trở đi.  
+> **Nguồn đối chiếu:** `docs/project-evolution/handoffs/PROJECT_HANDOFF_CONTEXT_V4.md` và mã nguồn hiện hành tại `d:/soc-agent/`.
 
 ---
 
@@ -46,3 +46,19 @@ Evaluation Harness (`eval/harness.py`) đánh giá định lượng và công b�
 - Prompt hệ thống tĩnh `messages[0]` (`AGENT_SYSTEM_PROMPT` trong `agent/prompts.py`) và tập 8 công cụ ở Bước 3 của `CF3` và `CF4` **giống hệt nhau 100% từng ký tự**, tuyệt đối không đề cập tới L1, L2, Sigma-Lite hay cơ chế sửa một lần.
 - Hàm `run_paired_cf3_cf4()` trong `agent/loop.py` chỉ thực thi Bước 3 **một lần duy nhất**: đầu ra lượt 1 tạo nhánh `CF3`, đồng thời đi trực tiếp vào đường ống xác minh/sửa để tạo nhánh `CF4`.
 - Khử trùng lặp cặp và lấy mẫu phân tầng tiền đăng ký (`eval/sampling.py`, `seed=2026`), phục vụ gán nhãn mù (`eval/labeling/blind_label_ui.py`) và tính độ đo + Cluster Bootstrap 95% CI theo `incident_id` (`eval/metrics/`).
+- Mỗi lượt chạy Harness tự động ghi `run_manifest.json` (`git_commit`, `git_dirty`, `config_hash`, `llm_profile`, `ollama_use_gbnf_schema`, `num_ctx_by_role`) phục vụ truy vết phiên bản mà **tuyệt đối không rò rỉ** vào `blind_labeling_package.jsonl`.
+
+---
+
+## 4. Threats to Validity (Minh bạch Khoa học — `F-09`)
+
+1. **Ranh giới công bằng giữa `CF2` và `CF3`/`CF4` (`F-09`):**
+   - `CF2` (Direct LLM Baseline) được áp dụng đồng đều **ECS Field Projection (23 trường) + Compact Table + Selective Event Folding + Short Log ID Aliasing (`L01..`)** để loại trừ nhiễu do định dạng đầu vào so với `CF3`/`CF4`.
+   - `CF3` và `CF4` có thêm **1 Micro-Playbook** và **Seed Evidence Logs** trong `messages[1]` cùng 8 công cụ chỉ đọc — đây là một phần cấu thành kiến trúc Agent (khác biệt có chủ đích giữa Direct LLM vs. Tool-using Agent).
+   - Trong khi đó, so sánh nội bộ **`CF3` vs. `CF4`** (đo tác động thuần của lớp kiểm chứng hai tầng + sửa một lần) đạt **bất biến 100% từng byte** ở Prompt Bước 3 và bộ 8 công cụ, chạy Bước 3 đúng một lần duy nhất cho cả hai nhánh.
+2. **Đóng băng cấu hình GBNF & `num_ctx` xuyên suốt thực nghiệm:**
+   - Cờ `ollama_use_gbnf_schema` và bảng `num_ctx_by_role` (`agent=16384`, `triage=16384`, `verifier=4096`) phải được chốt một lần sau Smoke-Test 15 phút và đóng băng đồng nhất xuyên suốt `CF2`–`CF4` (xác minh qua `config_hash` trong `run_manifest.json`).
+3. **Tách bạch Cold-run vs. Warm-cache latency trong K1:**
+   - `verifier_cache.db` bền vững giúp tăng tốc các lượt chạy lặp `n_runs`, nhưng chỉ số hiệu năng vận hành SOC thực tế phải báo cáo tách riêng `cold_run_latency_ms` (lượt 1, `cache_hit=False`) khỏi `warm_cache_latency_ms` (lượt 2..N).
+4. **Ranh giới Offline Mock vs. Live Lab:**
+   - Toàn bộ 73 bài test tại thời điểm đóng gói V4 là `VERIFIED_MOCK` (100% offline); mọi kết luận về tốc độ Ollama CPU-only, RAM 64 GB, cấu trúc ECS thực tế trên `LAKE01`, và chỉ số chất lượng `(H, W, L1–L6, K1–K4)` đều ở trạng thái `UNMEASURED` cho đến khi chạy thực nghiệm thật trên Laptop B + ASUS NUC 13 Pro.

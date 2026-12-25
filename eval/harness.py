@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
+import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -47,6 +49,47 @@ def _fetch_evidence_logs(es_client: Any, claim_dict: dict[str, Any]) -> list[dic
         except Exception:
             logs.append({"index": idx, "log_id": lid, "source": {}})
     return logs
+
+
+def get_git_metadata(repo_root: str | Path | None = None) -> dict[str, Any]:
+    """Safely read current git commit hash and dirty state; falls back to None outside git repos."""
+    cwd = Path(repo_root) if repo_root is not None else PROJECT_ROOT
+    try:
+        commit_proc = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=str(cwd),
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        if commit_proc.returncode != 0:
+            return {"git_commit": None, "git_dirty": None}
+        commit_hash = commit_proc.stdout.strip() or None
+
+        status_proc = subprocess.run(
+            ["git", "status", "--porcelain"],
+            cwd=str(cwd),
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        git_dirty = bool(status_proc.stdout.strip()) if status_proc.returncode == 0 else None
+        return {"git_commit": commit_hash, "git_dirty": git_dirty}
+    except Exception:
+        return {"git_commit": None, "git_dirty": None}
+
+
+def compute_config_hash(settings: Settings) -> str:
+    """Compute deterministic SHA-256 hash over frozen Settings (including Phase 09 num_ctx & GBNF keys)."""
+    canonical = json.dumps(
+        settings.model_dump(mode="json"),
+        sort_keys=True,
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
 def _write_jsonl(path: Path, rows: list[dict[str, Any]]) -> None:
@@ -501,6 +544,7 @@ def run_evaluation_harness(
     runs_path = out_dir / "eval_runs.jsonl"
     blind_path = out_dir / "blind_labeling_package.jsonl"
     keymap_path = out_dir / "blind_key_map_private.jsonl"
+    manifest_path = out_dir / "run_manifest.json"
 
     _write_jsonl(runs_path, run_records)
     _write_jsonl(blind_path, blind_items)
@@ -513,18 +557,53 @@ def run_evaluation_harness(
         for c in (r.get("claims") or [])
         if isinstance(c, dict)
     ]
+    sigma_lite_stats = compute_sigma_lite_stats(cf4_claims_all)
+    quote_match_mode_counts = compute_quote_match_mode_counts(cf4_claims_all)
+    configs_executed = sorted({r["config"] for r in run_records})
+
+    git_meta = get_git_metadata(PROJECT_ROOT)
+    config_hash = compute_config_hash(cfg)
+    num_ctx_by_role = {
+        "agent": cfg.ollama_num_ctx_agent,
+        "triage": cfg.ollama_num_ctx_triage,
+        "verifier": cfg.ollama_num_ctx_verifier,
+    }
+    manifest = {
+        "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+        "git_commit": git_meta["git_commit"],
+        "git_dirty": git_meta["git_dirty"],
+        "config_hash": config_hash,
+        "llm_profile": cfg.llm_profile,
+        "ollama_use_gbnf_schema": cfg.ollama_use_gbnf_schema,
+        "num_ctx_by_role": num_ctx_by_role,
+        "seed": seed,
+        "n_runs": n_runs,
+        "stage_wise": stage_wise,
+        "stage_order": stage_order,
+        "configs_executed": configs_executed,
+        "total_run_records": len(run_records),
+        "total_blind_items": len(blind_items),
+        "sigma_lite_stats": sigma_lite_stats,
+        "quote_match_mode_counts": quote_match_mode_counts,
+    }
+    manifest_path.parent.mkdir(parents=True, exist_ok=True)
+    manifest_path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")
 
     return {
         "runs_path": str(runs_path),
         "blind_package_path": str(blind_path),
         "key_map_path": str(keymap_path),
+        "manifest_path": str(manifest_path),
+        "git_commit": git_meta["git_commit"],
+        "git_dirty": git_meta["git_dirty"],
+        "config_hash": config_hash,
         "total_run_records": len(run_records),
         "total_blind_items": len(blind_items),
-        "configs_executed": sorted({r["config"] for r in run_records}),
+        "configs_executed": configs_executed,
         "stage_wise": stage_wise,
         "stage_order": stage_order,
-        "sigma_lite_stats": compute_sigma_lite_stats(cf4_claims_all),
-        "quote_match_mode_counts": compute_quote_match_mode_counts(cf4_claims_all),
+        "sigma_lite_stats": sigma_lite_stats,
+        "quote_match_mode_counts": quote_match_mode_counts,
     }
 
 

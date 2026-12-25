@@ -1,53 +1,59 @@
-# CURRENT STATE — `soc-agent`
+# CURRENT STATE — `soc-agent` (V4 Pre-Live Release Candidate)
 
 > **Ngày cập nhật snapshot:** 2026-12-25  
-> **Môi trường kiểm chứng:** Máy C (`d:/soc-agent/`, Windows, Python 3.14.2, `.venv`, 100% offline).
+> **Môi trường kiểm chứng:** Máy C (`d:/soc-agent/`, Windows, Python 3.14.2, `.venv`, 100% offline).  
+> **Trạng thái phát hành:** `READY FOR LIVE SMOKE-TEST & BENCHMARK DATA COLLECTION (V4)` (`v4.0-rc-pre-live`).
 
 ---
 
-## 1. Trạng thái Kiểm thử (Chạy thực tế)
+## 1. Trạng thái Kiểm thử & Git Traceability
 
-- **Lệnh kiểm chứng:** `.\.venv\Scripts\pytest.exe -v`
-- **Kết quả:** **56 passed, 0 failed** (1 `StarletteDeprecationWarning` từ `fastapi.testclient`, không ảnh hưởng chức năng).
-  - 50 tests nền từ Phase 1 → Phase 7 + LLM Router (`test_phase1.py`..`test_phase7.py`, `test_llm_router.py`).
-  - 6 tests mới của **Phase 7.1** (`tests/test_phase7_fixes.py`).
-- **Smoke-test benchmark offline:** `.\.venv\Scripts\python.exe scripts/bench_ollama_nuc.py --dry-run` -> **exit code 0**, xác nhận `inline_json_schema` loại bỏ hoàn toàn `$defs`/`$ref` và giữ nguyên `anyOf` + `additionalProperties: false`.
+- **Bộ kiểm thử (`.\.venv\Scripts\pytest.exe -v`):** **73 passed, 0 failed** (1 `StarletteDeprecationWarning` từ `fastapi.testclient`).
+  - Phase 1 → Phase 7 + LLM Router: 50 tests
+  - Phase 7.1 (`tests/test_phase7_fixes.py`): 6 tests
+  - Phase 08 (`tests/test_phase8.py`): 6 tests
+  - Phase 09 (`tests/test_phase9.py`): 7 tests
+  - Phase 10 (`tests/test_phase10.py`): 4 tests
+- **Các lệnh CLI offline đã xác minh (`exit code 0`):**
+  - `.\.venv\Scripts\python.exe scripts/bench_ollama_nuc.py --dry-run` (`agent_num_ctx=16384`, `verifier_num_ctx=4096`)
+  - `.\.venv\Scripts\python.exe scripts/smoke_live_check.py --mock` (`overall_status="UNMEASURED"` — 4 PASS mock safety, 12 UNMEASURED live hardware/lab, 0 FAIL)
+  - `.\.venv\Scripts\python.exe -m eval.harness --mock --n-runs 2 --stage-wise` (xuất `eval_runs.jsonl`, `blind_labeling_package.jsonl`, `blind_key_map_private.jsonl`, `run_manifest.json`)
+- **Trạng thái Git:** Đã khởi tạo nhánh `main`, `.gitignore` chặn tuyệt đối `.env`, `*.pem`, `*.crt`, `*.key`, `.venv/`, `logs/`, `*.db*`, `blind_key_map_private.jsonl` (giữ nguyên `tests/fixtures/`), đánh mốc từ `chore: baseline v3.0-pre-p08` → `phase-08` → `phase-09` → `phase-10` + tag **`v4.0-rc-pre-live`**.
 
 ---
 
 ## 2. Cờ Cấu hình Mặc định (`.env.example` & `config/settings.yaml`)
 
-| Cờ / Biến môi trường | Giá trị mặc định trong `.env.example` | Ý nghĩa hiện tại |
+| Cờ / Tham số | Giá trị mặc định | Ghi chú |
 | :--- | :--- | :--- |
-| `ES_MOCK_MODE` | `true` | Dùng `InMemoryESClient` với dữ liệu fixture offline. |
-| `SOAR_MOCK_MODE` | `true` | Mô phỏng thực thi & rollback SOAR, không gọi SSH/WinRM thật. |
-| `LLM_MOCK_MODE` | `true` | Trả về JSON mock nội bộ, không mở kết nối mạng tới Ollama/API. |
-| `LLM_PROFILE` | `local` | Định tuyến mặc định về Ollama local (`qwen3.6:35b-a3b` & `gemma4:26b`) khi tắt mock. |
-| `OLLAMA_NUM_CTX` | `16384` | Đồng bộ với `config/settings.yaml`. |
+| `ES_MOCK_MODE` | `true` | Chuyển `false` khi kết nối `LAKE01` (`10.10.30.10:9200`). |
+| `SOAR_MOCK_MODE` | `true` | Chuyển `false` khi thử SOAR thật trên `ORCH01`. |
+| `LLM_MOCK_MODE` | `true` | Chuyển `false` khi kết nối Ollama NUC 13 Pro / API. |
+| `LLM_PROFILE` | `local` | Định tuyến 3 vai trò qua Ollama (`local` \| `api` \| `hybrid`). |
+| `ollama_num_ctx` / `ollama_num_ctx_agent` / `ollama_num_ctx_triage` | `16384` | Đồng nhất `agent == triage` tránh reload runner Ollama. |
+| `ollama_num_ctx_verifier` | `4096` | Tự nâng bảo thủ `4096 -> 8192 -> 16384` theo ngưỡng `3200` token. |
+| `ollama_use_gbnf_schema` | `true` | Chuyển `false` nếu smoke-test đo `gbnf_vs_json_eval_rate_ratio < 0.70`. |
 
 ---
 
-## 3. Phân tách Đã Xác minh Mock vs Chưa Đo trên Lab Thật
+## 3. Phân tách `VERIFIED_MOCK` vs `UNMEASURED` vs `DEFERRED`
 
-### Đã xác minh ở mức Offline Mock (`VERIFIED_MOCK`)
-- Toàn bộ luồng 6 bước (I4 -> Enrich -> Entity Graph -> Agent Loop -> Verification L1/L2-Rules/Sigma-Lite/L2-LLM + Repair -> Merge -> Triage).
-- Bộ tối ưu CPU-only Phase 6–7 (ECS Projection, KV Cache Prefix Lock, Duplicate Guard, Short Aliasing `L01..`, Selective Event Folding, Compact Table, Early-Stopping SC, Sigma-Lite, Shared Log Prefix Caching, Micro-Playbooks, `--stage-wise`).
-- **Toàn bộ 5 bản vá góc cạnh Phase 7.1 đã hoàn tất và pass test offline:**
-  1. Không gộp nhầm sự kiện tiến trình/script/tệp; giữ `>= 5` `sample_log_ids` cho nhóm ồn (`4625`, ...) và hỗ trợ `alert_metadata` cho Sigma-Lite `T1110`.
-  2. Chống lệch cột TSV và tiêm dòng giả `L99\t...` trong payload S7 (`sanitize_tsv_cell`).
-  3. Ánh xạ ngược toàn bộ ES `_id` thật về alias `L01..` trong `run_repair_turn()`.
-  4. Checklist `required_observables` & `negative_indicators` cho 23 kỹ thuật MITRE trong `config/attack_offline.json` và đưa vào prompt `l2_llm.py`.
-  5. Script `scripts/bench_ollama_nuc.py` sẵn sàng đo thực tế trên NUC 13 Pro.
-- Evaluation Harness, Stratified Sampling, Metrics + Cluster Bootstrap, Blind Labeling UI và Analyst Command Center UI (Replay & Mock Live).
+- **`VERIFIED_MOCK` (73/73 PASS offline):** Toàn bộ pipeline 6 bước, tất cả Blocker P0/P1/P2 của Review V3 (`F-01`, `F-02`, `F-03`/`EVO-11`, `F-04`/`EVO-13a`, `F-05`, `F-06`, `F-07`, `F-08`/`EVO-13b`, `F-10`, `EVO-12` modified, phần telemetry `EVO-14`), Git traceability (`run_manifest.json` tách biệt tuyệt đối khỏi `blind_labeling_package.jsonl`), và khung cổng nghiệm thu `scripts/smoke_live_check.py`.
+- **`UNMEASURED` (phải đo trực tiếp trên Laptop B + `LAKE01` + ASUS NUC 13 Pro):**
+  1. RAM RSS 2 model song song & swap trên 64 GB DDR4 (`qwen3.6:35b-a3b` 16K + `gemma4:26b` 4K).
+  2. `eval_rate_tok_s`, `gbnf_vs_json_eval_rate_ratio`, và quét `OLLAMA_NUM_THREAD ∈ {4, 6, 8, 12}`.
+  3. Độ khớp trường ECS thật trên `LAKE01` (Elastic 8.19.x), bao gồm cấu trúc `threshold_result` của R8.
+  4. Độ trễ `cold_run_latency_ms` thực tế, tỉ lệ `uncertain`, `num_ctx_escalated`, `sanitized_projection` trên S2 & S7 live.
+  5. Thực thi SOAR thật + Rollback qua SSH `NET01` & WinRM HTTPS `DC01` (`pywinrm`).
+- **`DEFERRED`:** Mọi rule negative filter Sigma-Lite mới (phần rule của `EVO-14`) chỉ được xem xét sau khi soi log thật từ `LAKE01`.
 
-### Chưa đo / Chưa xác minh trên Lab Vật lý (`UNMEASURED`)
-1. **Điểm nối `alert_metadata` còn hở ở caller (`OPEN CHECK` — phát hiện khi kiểm tra chỉ-đọc):**
-   - `agent/loop.py::run_paired_cf3_cf4()` và `eval/harness.py::_run_stage_wise_cf3_cf4()` hiện gọi `v_pipe.verify_claim(claim, seen_log_ids)` nhưng **chưa truyền `alert_metadata`** của alert R8 xuống `verify_technique_sigma_lite()` (nhánh `>= 5` mẫu `4625` trong `evidence_docs` vẫn hoạt động độc lập).
-2. **Benchmark Ollama thật trên ASUS NUC 13 Pro (64 GB DDR4 CPU-only):**
-   - Chạy `scripts/bench_ollama_nuc.py` (bỏ `--dry-run`) để đo thực tế `eval_rate_tok_s`, `prompt_eval_duration_ms`, `eval_duration_ms` khi xen kẽ `qwen3.6:35b-a3b` và `gemma4:26b`, kiểm chứng hiệu năng GBNF giữa `format="json"` vs `inline_json_schema(...)` (có `anyOf` + `additionalProperties: false`), và quét `OLLAMA_NUM_THREAD` (`4`/`6`/`8`/`12`).
-3. **Kết nối `LAKE01` (Elasticsearch 8.19.x) thật:**
-   - Xác minh `ES_API_KEY`, `ES_CA_CERT`, cấu trúc trường ECS thực tế trên `winlogbeat-*`, `filebeat-*`, `nftables-*`, `.alerts-security.alerts-*` (bao gồm Threshold Rule R8).
-4. **Thực thi SOAR thật từ `ORCH01`:**
-   - Kiểm thử SSH `soar-block` tới `NET01` và WinRM HTTPS `:5986` (`pywinrm`) tới `DC01` cùng quy trình rollback.
-5. **Chạy thực nghiệm chính thức `CF1`–`CF4` trên đủ kịch bản S1–S8:**
-   - Thu thập dữ liệu thật `n_runs`, đo độ trễ S2/S7 live, xuất gói gán nhãn mù, thực hiện chấm mù 2 người (tính Cohen's kappa) và tính bảng kết quả cuối cùng với Cluster Bootstrap 95% CI.
+---
+
+## 4. Checklist Chuyển sang Laptop B & ASUS NUC 13 Pro
+
+1. Sao chép repo sạch (tag `v4.0-rc-pre-live`), tạo `.env` từ `.env.example` (tuyệt đối không commit `.env`).
+2. Trên ASUS NUC 13 Pro: đặt `OLLAMA_MAX_LOADED_MODELS=2`, `OLLAMA_KEEP_ALIVE=-1`, `OLLAMA_FLASH_ATTENTION=1`, `OLLAMA_KV_CACHE_TYPE=q8_0`, chạy `.\.venv\Scripts\python.exe scripts/bench_ollama_nuc.py --threads 4,6,8,12 --compare-gbnf`.
+3. Chốt `OLLAMA_NUM_THREAD` và `ollama_use_gbnf_schema` theo ma trận Pass/Fail (`scripts/smoke_live_check.py --evaluate-logs ...`).
+4. Bật `ES_MOCK_MODE=false` để chạy `--check-es` đọc 1 Query Alert (S2) + 1 Threshold Alert (R8) thật từ `LAKE01`.
+5. Bật `LLM_MOCK_MODE=false`, chạy 1 sự cố S2 + 1 sự cố S7 thật, kiểm tra `logs/llm_calls.jsonl` & `run_manifest.json` qua `scripts/smoke_live_check.py`.
+6. Bật `SOAR_MOCK_MODE=false` kiểm thử Tier 2 `block_ip` (`ATK01`) + Tier 3 `disable_user` (tài khoản test trong OU cho phép) + Rollback.

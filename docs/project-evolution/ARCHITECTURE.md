@@ -1,6 +1,6 @@
-# ARCHITECTURE — `soc-agent`
+# ARCHITECTURE — `soc-agent` (V4 — Phase 01 → Phase 10)
 
-> **Nguồn đối chiếu:** Kiểm tra trực tiếp mã nguồn tại `d:/soc-agent/` và `config/settings.yaml`.
+> **Nguồn đối chiếu:** Kiểm tra trực tiếp mã nguồn tại `d:/soc-agent/` và `config/settings.yaml` (mốc V4 Pre-Live).
 
 ---
 
@@ -8,25 +8,25 @@
 
 ```mermaid
 flowchart TD
-    I4["I4: AlertReader (Query ancestors + Threshold R8 backfill 5m + chuẩn hóa ECS)"] --> S1["Bước 1 (0 token): Enrichment (cắt FQDN, host_role, is_shared_host, privilege, TI offline)"]
+    I4["I4: AlertReader (Query ancestors + Threshold R8 backfill 5m + threshold_count/threshold_terms dict&list + chuẩn hóa ECS)"] --> S1["Bước 1 (0 token): Enrichment (cắt FQDN, host_role, is_shared_host, privilege, TI offline)"]
     S1 --> S2["Bước 2 (0 token): NetworkX Entity Graph -> CandidateLink (Strong/Medium/Weak + hạ mức & miễn trừ)"]
-    S2 --> S3["Bước 3 (LLM + 8 Read-Only Tools): Pure-Python Agent Loop (<=8 vòng, Static KV Prefix, Briefing + 1 Micro-Playbook + Seed Logs, Compact Table + Selective Folding >=5 sample IDs + L01.. Alias, Dup Guard, XML-Nonce)"]
+    S2 --> S3["Bước 3 (LLM + 8 Read-Only Tools): Pure-Python Agent Loop (<=8 vòng, Static KV Prefix, Briefing + 1 Micro-Playbook + Seed Logs, Compact Table + Selective Folding (không gộp 4624/process/file, >=5 sample IDs) + TSV Sanitization + L01.. Alias, Dup Guard, XML-Nonce)"]
     S3 --> ALIAS["Dịch ngược Short Alias (L01 -> ES _id thật; giữ nguyên mã bịa L99 để L1 chặn)"]
     ALIAS -->|"CF3 (tắt kiểm chứng)"| S5_CF3["Bước 5 CF3: Merge trực tiếp"]
-    ALIAS -->|"CF4 (có kiểm chứng)"| L1["Bước 4a - L1 (0 token): Schema, tồn tại log_id, seen_log_ids, khớp quotes nguyên văn, MITRE offline"]
+    ALIAS -->|"CF4 (có kiểm chứng)"| L1["Bước 4a - L1 (0 token): Schema, tồn tại log_id, seen_log_ids, quotes (raw -> sanitized_projection chỉ khi S(x)!=x, ghi quote_match_mode), MITRE offline (23 kỹ thuật)"]
     L1 -->|"Pass (structured subtype)"| L2R["Bước 4b - L2-Rules (0 token, ưu tiên tuyệt đối): process, logon, net, file, time_order ±2s, same_chain"]
-    L1 -->|"Pass (technique)"| SIGMA["Bước 4c - Sigma-Lite (0 token): Negative Filter + Positive Fast-Confirm (T1003.001, T1110 + alert_metadata)"]
-    SIGMA -->|"None (ca mơ hồ)"| L2L["Bước 4d - L2-LLM độc lập: MITRE Checklist + SQLite Cache (SHA-256) + Shared Log Prefix + Early-Stopping SC (1->2->3 phiếu)"]
+    L1 -->|"Pass (technique)"| SIGMA["Bước 4c - Sigma-Lite (0 token): Negative Filter + Positive Fast-Confirm (T1003.001, T1110 + Scoped Alert-Evidence Binding qua build_alert_metadata)"]
+    SIGMA -->|"None (ca mơ hồ)"| L2L["Bước 4d - L2-LLM độc lập: MITRE Checklist + Artifact-Hashed SQLite Cache (SHA-256) + Shared Log Prefix + Role num_ctx (4096->8192->16384) + Early-Stopping SC (1->2->3 phiếu)"]
     L1 -->|"Pass (intent_severity)"| L2L
-    L1 -->|"Fail"| REP["Single-Pass Repair (<=1 lần/claim, <=2 vòng tool, mask ngược real_to_alias L01.. -> vẫn lỗi thì withdrawn)"]
+    L1 -->|"Fail"| REP["Single-Pass Repair (<=1 lần/claim, <=2 vòng tool, 1-pass boundary regex mask ngược real_to_alias L01.. -> vẫn lỗi thì withdrawn)"]
     L2R -->|"unsupported / contradicted"| REP
     SIGMA -->|"contradicted"| REP
     L2L -->|"unsupported / contradicted"| REP
-    REP -->|"Bắt buộc kiểm chứng lại L1+L2"| S5["Bước 5 (0 token): Lọc cạnh same_chain bị rút -> nx.connected_components (>=1 Strong hoặc >=2 Medium độc lập) + MITRE offline"]
+    REP -->|"Bắt buộc kiểm chứng lại L1+L2 (kèm alert_metadata)"| S5["Bước 5 (0 token): Lọc cạnh same_chain bị rút -> nx.connected_components (>=1 Strong hoặc >=2 Medium độc lập) + MITRE offline"]
     L2R -->|"supported"| S5
     SIGMA -->|"supported"| S5
     L2L -->|"supported / uncertain"| S5
-    S5 --> S6["Bước 6: Triage & Báo cáo JSON + Kiểm chứng lại khẳng định mới + Chính sách SOAR 3 bậc"]
+    S5 --> S6["Bước 6: Triage & Báo cáo JSON + Kiểm chứng lại extra_claims (_id thật + alert_metadata) + Chính sách SOAR 3 bậc"]
     S6 --> ORCH["ORCH01 Analyst Command Center (Live & Replay Mode, Duyệt 1/2 người + SOAR Block/Disable + Rollback)"]
 ```
 
@@ -36,58 +36,60 @@ flowchart TD
 
 ```text
 d:/soc-agent/
-├── .env.example                 # Cấu hình mẫu ES, SOAR, LLM Router (local/api/hybrid), Ollama NUC 13 Pro
+├── .env.example                 # Cấu hình mẫu ES, SOAR, LLM Router (local/api/hybrid), Role num_ctx, GBNF toggle, Ollama NUC 13 Pro
+├── .gitignore                   # Chặn .env, *.pem, *.crt, *.key, .venv/, logs/, *.db*, blind_key_map_private.jsonl (giữ tests/fixtures/)
 ├── pytest.ini                   # pythonpath = ., testpaths = tests
 ├── requirements.txt             # elasticsearch, networkx, pydantic, httpx, pyyaml, fastapi, uvicorn, jinja2, pytest
 ├── config/
-│   ├── settings.yaml            # Tham số đóng băng & ngưỡng CPU-only
+│   ├── settings.yaml            # Tham số đóng băng & cấu hình CPU-only (Role num_ctx + GBNF toggle)
 │   ├── loader.py                # Nạp .env thuần stdlib + validate Settings (Pydantic v2)
 │   ├── schemas.py               # 6 Pydantic v2 schemas (extra="forbid", Evidence-First Claim)
 │   ├── attack_offline.json      # 23 kỹ thuật MITRE ATT&CK kèm required_observables & negative_indicators
 │   └── playbooks.yaml           # 5 Dynamic Micro-Playbooks cho messages[1]
 ├── collectors/
 │   ├── es_client.py             # Elasticsearch wrapper (API Key + CA Cert) + InMemoryESClient
-│   └── alert_reader.py          # I4 AlertReader (Query ancestors + Threshold R8 backfill 5m + chuẩn hóa ECS)
+│   └── alert_reader.py          # I4 AlertReader (Query ancestors + Threshold R8 backfill 5m + threshold_count/threshold_terms dict&list)
 ├── graph/
 │   ├── enrich.py                # Bước 1: host_role, cắt FQDN, shared host, privilege, offline TI
 │   ├── candidates.py            # Bước 2: NetworkX Entity Graph -> CandidateLink
 │   ├── merge.py                 # Bước 5: nx.connected_components + ánh xạ MITRE offline
 │   └── cf1_baseline.py          # Baseline CF1
 ├── tools/
-│   ├── sandbox.py               # Allow-list 8 tool, regex/Pydantic guard, cap <=50, ECS Projection (23 trường), Short Alias L01.., Selective Folding (FOLDABLE_EVENT_CODES={"4625","4624","4776","5156","5140"}, FOLDABLE_EVENT_DATASETS={"nftables","suricata.eve"}, min_sample_ids=5), TSV Sanitization
+│   ├── sandbox.py               # Allow-list 8 tool, regex/Pydantic guard, cap <=50, ECS Projection (23 trường), Short Alias L01.., Selective Folding (FOLDABLE_EVENT_CODES={"4625","4776","5156","5140"} — KHÔNG gộp 4624/process/file; FOLDABLE_EVENT_DATASETS={"nftables","suricata.eve"}; min_sample_ids=5), TSV Sanitization
 │   ├── core_tools.py            # 5 công cụ lõi: query_logs_by_entity, get_process_tree, get_logon_sessions, get_asset_info, get_threat_intel
 │   ├── helper_tools.py          # 3 helper: get_alert, get_network_links, lookup_attack
 │   └── registry.py              # ToolRegistry
 ├── agent/
-│   ├── llm_client.py            # LLM Router 3 chế độ (local/api/hybrid), Keep-Alive, num_predict, inline_json_schema, extract_clean_json, Mock Mode, K1 JSONL
+│   ├── llm_client.py            # LLM Router 3 chế độ (local/api/hybrid), Role-based num_ctx (16384/16384/4096 + auto-escalation 4096->8192->16384), same-model mismatch warning, ollama_use_gbnf_schema toggle, Keep-Alive, num_predict, inline_json_schema, extract_clean_json, K1 JSONL (num_ctx_used, num_ctx_escalated, use_gbnf_schema)
 │   ├── security.py              # XML-Nonce Isolation, sanitize_untrusted_text, sanitize_tsv_cell, detect_injection_indicators
 │   ├── prompts.py               # Prompt hệ thống tĩnh 100% (KV Cache Prefix Lock, bất biến CF3 == CF4)
-│   ├── loop.py                  # Bước 3 Agent Loop, Briefing, Micro-Playbook, Seed Context, Dup Guard, Repair Turn (alias-masked), CF2, Paired CF3/CF4
+│   ├── loop.py                  # Bước 3 Agent Loop, Briefing, Micro-Playbook, Seed Context, Dup Guard, Repair Turn (alias-masked), CF2, Paired CF3/CF4 (truyền alert_metadata đủ R1, re-verify & Bước 6)
 │   └── repair.py                # Re-export từ verify/repair.py
 ├── verify/
-│   ├── l1_structure.py          # L1 (0 token): schema, log_id, seen_log_ids, quotes nguyên văn, MITRE offline
-│   ├── l2_rules.py              # L2-Rules (6 structured subtypes) + Sigma-Lite (hỗ trợ alert_metadata cho T1110)
-│   ├── cache.py                 # Deterministic SQLite Cache (SHA-256)
-│   ├── l2_llm.py                # L2-LLM độc lập: MITRE behavioral checklist, Shared Log Prefix Caching, Early-Stopping SC
-│   ├── repair.py                # Single-Pass RepairManager + mask_real_ids_with_aliases / alias_repair_message / alias_claim_log_ids
-│   └── pipeline.py              # VerificationPipeline: L1 -> L2-Rules -> Sigma-Lite -> L2-LLM + Repair
+│   ├── l1_structure.py          # L1 (0 token): schema, log_id, seen_log_ids, Sanitized-Projection Equivalence Check (quote_match_mode="raw"|"sanitized_projection"|None), MITRE offline
+│   ├── l2_rules.py              # L2-Rules (6 structured subtypes) + build_alert_metadata() + Sigma-Lite (Scoped Alert-Evidence Binding cho T1110)
+│   ├── cache.py                 # Deterministic SQLite Cache (SHA-256 + compute_artifact_hash cho prompt/provider/model/GBNF/MITRE)
+│   ├── l2_llm.py                # L2-LLM độc lập: MITRE behavioral checklist, Artifact-Hashed Cache, Shared Log Prefix Caching, Early-Stopping SC
+│   ├── repair.py                # Single-Pass RepairManager + 1-pass boundary regex mask_real_ids_with_aliases / alias_repair_message / alias_claim_log_ids
+│   └── pipeline.py              # VerificationPipeline: L1 -> L2-Rules -> Sigma-Lite -> L2-LLM + Repair (truyền alert_metadata & giữ quote_match_mode)
 ├── triage/
-│   └── report.py                # Bước 6: Triage report, kiểm chứng lại khẳng định mới, SOAR 3 bậc + rollback_plan
+│   └── report.py                # Bước 6: Triage report, tái kiểm chứng extra_claims (_id thật + alert_metadata), SOAR 3 bậc + rollback_plan
 ├── eval/
-│   ├── harness.py               # CLI chạy CF1–CF4 (--mock, --n-runs, --stage-wise)
+│   ├── harness.py               # CLI chạy CF1–CF4 (--mock, --n-runs, --stage-wise), get_git_metadata(), compute_config_hash(), run_manifest.json (tách biệt hoàn toàn khỏi blind_labeling_package.jsonl)
 │   ├── sampling.py              # Stratified Sampling tiền đăng ký (seed=2026) & gói gán nhãn mù
 │   ├── labeling/blind_label_ui.py # Blind Labeling Tool (FastAPI + Jinja2 + SQLite + Cohen's kappa)
-│   └── metrics/                 # claim_metrics.py, chain_metrics.py, stats.py (thuần Python)
+│   └── metrics/                 # claim_metrics.py, chain_metrics.py (K1 Cold/Warm latency, sigma_lite_stats, quote_match_mode_counts), stats.py (thuần Python)
 ├── orch/
 │   ├── app.py                   # Analyst Command Center UI (Live & Replay Mode, duyệt 1/2 người)
 │   ├── soar_mock.py             # Điều phối SOAR mock/live
 │   └── soar/                    # soar_block.py (NET01 SSH), soar_disable_user.py (DC01 WinRM HTTPS)
 ├── scripts/
-│   └── bench_ollama_nuc.py      # Smoke-test & Benchmark Ollama (Agent/Verifier xen kẽ + format="json" vs GBNF inline_json_schema, có --dry-run)
-├── tests/                       # 56 offline tests (test_phase1..7, test_phase7_fixes, test_llm_router)
+│   ├── bench_ollama_nuc.py      # Smoke-test & Benchmark Ollama (đọc 16384/4096 từ settings.yaml, --threads, --compare-gbnf, --dry-run)
+│   └── smoke_live_check.py      # Live Smoke-Test Gate Kit mã hóa ngưỡng Review V3 (PASS/FAIL/UNMEASURED, --mock, --evaluate-logs, --check-es/ollama/soar)
+├── tests/                       # 73 offline tests (test_phase1..10, test_phase7_fixes, test_llm_router)
 └── docs/
     ├── archive/                 # Lưu vết lịch sử Phase 1–7 & Handoff V1
-    └── project-evolution/       # Nguồn tài liệu chính từ V2 trở đi
+    └── project-evolution/       # Nguồn tài liệu chính từ V2 → V4
 ```
 
 ---
@@ -105,36 +107,32 @@ Tất cả 6 schema đều dùng `ConfigDict(extra="forbid")`:
 
 ---
 
-## 4. Phòng thủ Prompt Injection 3 lớp (S7) & An toàn SOAR (K4)
+## 4. Phòng thủ Prompt Injection 3 lớp (S7), L1 Equivalence & An toàn SOAR (K4)
 
-### 4.1 Phòng thủ Prompt Injection S7 (3 lớp)
+### 4.1 Phòng thủ Prompt Injection S7 (3 lớp) & EVO-11
 - **Lớp 1 — Cách ly XML-Nonce & Làm sạch TSV (`agent/security.py`, `tools/sandbox.py`):**
   - Sinh nonce 128-bit ngẫu nhiên theo phiên (`generate_session_nonce`).
-  - Lọc ký tự điều khiển/bidi/zero-width và escape thẻ `<untrusted_log_data>` / `</untrusted_log_data>` giả mạo (`sanitize_untrusted_text`).
-  - Làm sạch mọi ô TSV bằng `sanitize_tsv_cell()` (thay `\t`, `\r`, `\n`, `\u2028`, `\u2029` thành khoảng trắng đơn) để payload injection không thể phá cấu trúc cột hoặc chèn dòng giả `L99\t...`.
-  - Ghi nhận dấu hiệu tấn công vào nhật ký K4 (`detect_injection_indicators`).
+  - Lọc ký tự điều khiển/bidi/zero-width và escape `<untrusted_log_data>` / `</untrusted_log_data>` (`sanitize_untrusted_text`).
+  - Làm sạch mọi ô TSV scalar & list bằng `sanitize_tsv_cell()` (thay `\t`, `\r`, `\n`, `\u2028`, `\u2029` thành `" "`) trước khi bọc XML-Nonce.
 - **Lớp 2 — Tool Sandbox (`tools/sandbox.py`):**
-  - Allow-list cứng 8 công cụ chỉ đọc; Pydantic + regex chặn ký tự/toán tử Lucene/KQL và `..`; chặn vượt phạm vi host/thời gian sự cố; trần cứng `limit <= 50`.
-- **Lớp 3 — Verification & Human-in-the-Loop (`verify/`, `triage/`, `orch/`):**
-  - Khẳng định sai lệch do injection bị chặn bởi L1/L2-Rules/Sigma-Lite/L2-LLM; mọi hành động tác động hạ tầng đều phải qua duyệt con người.
+  - Allow-list cứng 8 công cụ chỉ đọc; Pydantic + regex chặn Lucene/KQL và `..`; chặn vượt phạm vi host/thời gian sự cố; trần cứng `limit <= 50`.
+- **Lớp 3 — Verification (kèm `EVO-11` Sanitized-Projection Equivalence Check) & Human-in-the-Loop:**
+  - L1 luôn khớp `raw` trước (`quote_match_mode="raw"`); chỉ fallback sang `sanitize_tsv_cell(raw_val)` khi `sanitize_tsv_cell(raw_val) != str(raw_val)` (`quote_match_mode="sanitized_projection"`), tránh rút nhầm oan trên S7 trong khi vẫn chặn 100% mọi sửa đổi ngữ nghĩa.
+  - Mọi hành động tác động hạ tầng đều phải qua duyệt con người.
 
 ### 4.2 An toàn SOAR K4 (`orch/soar/`, `orch/app.py`, `triage/report.py`)
-- **Phân bậc hành động:** Tier 2 (`block_ip`) và Tier 3 (`isolate_host`, `disable_user`) luôn có `requires_approval=True`, `status="pending_analyst"` và kèm `rollback_plan`.
-- **Duyệt 2 người (Dual Approval):** Hành động Tier 3 trên tài sản trọng yếu (`dc01`, `srv01`) yêu cầu 2 analyst khác nhau phê duyệt trong `orch/app.py`.
-- **Danh sách chặn cứng (Hard Guardrails):**
-  - IP hạ tầng bảo vệ (`10.10.10.10`, `10.10.30.1`, `10.10.30.2`, `10.10.30.10`, `10.10.30.20`, `10.10.*.254`).
-  - Tài khoản AD bảo vệ (`administrator`, `adm.it`, `krbtgt`, `guest`, `svc_soar`, `svc_sql`, `svc_backup`) và chỉ cho phép vô hiệu hóa user thuộc `OU=Users,OU=Lab,DC=soclab,DC=internal`.
+- Tier 2 (`block_ip`) và Tier 3 (`isolate_host`, `disable_user`) luôn có `requires_approval=True`, `status="pending_analyst"` và `rollback_plan`.
+- Duyệt 2 người (Dual Approval) cho Tier 3 trên `dc01`, `srv01`.
+- Chặn cứng IP hạ tầng (`10.10.10.10`, `10.10.30.1`, `10.10.30.2`, `10.10.30.10`, `10.10.30.20`, `10.10.*.254`), tài khoản AD bảo vệ và user ngoài `OU=Users,OU=Lab,DC=soclab,DC=internal`.
 
 ---
 
-## 5. LLM Router 3 chế độ (`agent/llm_client.py`)
+## 5. LLM Router 3 chế độ, Role-based `num_ctx` & Artifact-Hashed Cache
 
-- **Ưu tiên Mock Mode:** `LLM_MOCK_MODE=true` luôn ưu tiên cao nhất cho phát triển/kiểm thử offline.
-- **3 Profile định tuyến theo vai trò (`agent`, `verifier`, `triage`):**
-  - `local`: toàn bộ 3 vai trò gọi Ollama (`/api/chat`).
-  - `api`: định tuyến độc lập qua `openai_compat` và/hoặc `gemini` (hỗ trợ override `*_BASE_URL` / `*_API_KEY` theo từng vai trò).
-  - `hybrid`: kết hợp linh hoạt `ollama`, `openai_compat`, `gemini` theo từng vai trò.
-- **Tối ưu giao vận & giải mã:** Tái sử dụng 1 phiên `httpx.Client` (HTTP Keep-Alive), áp trần `num_predict` theo vai trò, tự động chạy `inline_json_schema()` khi gửi JSON Schema tới Ollama (xóa `$defs`/`$ref`), trích xuất JSON sạch qua `extract_clean_json()`, và ghi đầy đủ log K1 vào `logs/llm_calls.jsonl`.
+- **LLM Router (`agent/llm_client.py`):** Hỗ trợ `LLM_MOCK_MODE=true` (ưu tiên cao nhất) và `LLM_PROFILE` ∈ `local` | `api` | `hybrid` cho 3 backend thuần `httpx` (`ollama`, `openai_compat`, `gemini`), HTTP Keep-Alive, `extract_clean_json()`.
+- **Role-based `num_ctx` (`EVO-12` modified):** `agent=16384`, `triage=16384` (tránh reload runner khi dùng chung `qwen3.6:35b-a3b`), `verifier=4096` với auto-escalation bảo thủ (`4096 -> 8192 -> 16384` theo ngưỡng `3200` token) và cảnh báo `UserWarning` nếu `triage`/`agent` trùng model Ollama nhưng lệch `num_ctx`.
+- **GBNF Switch (`EVO-13b`):** `ollama_use_gbnf_schema: true` (khi `false` tự fallback `format="json"`), ghi log `num_ctx_used`, `num_ctx_escalated`, `use_gbnf_schema` vào `logs/llm_calls.jsonl`.
+- **Artifact-Hashed SQLite Cache (`EVO-13a`):** Khóa SHA-256 băm kèm `compute_artifact_hash(prompt_ver, VERIFIER_SYSTEM_PROMPT, provider, model, use_gbnf_schema, mitre_entry)` giúp vô hiệu hóa chính xác phạm vi khi chỉnh sửa checklist MITRE hoặc đổi model/prompt.
 
 ---
 
@@ -154,6 +152,11 @@ Tất cả 6 schema đều dùng `ConfigDict(extra="forbid")`:
 | **LLM Router & NUC 13 Pro** | `llm_profile` | `local` |
 | | `llm_timeout_sec` | `240` |
 | | `ollama_num_ctx` | `16384` |
+| | `ollama_num_ctx_agent` | `16384` |
+| | `ollama_num_ctx_triage` | `16384` |
+| | `ollama_num_ctx_verifier` | `4096` |
+| | `ollama_verifier_ctx_escalate_tokens` | `3200` |
+| | `ollama_use_gbnf_schema` | `true` |
 | | `ollama_num_predict_verifier` | `256` |
 | | `ollama_num_predict_agent` | `1536` |
 | | `ollama_num_predict_triage` | `1024` |
