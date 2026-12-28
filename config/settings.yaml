@@ -22,12 +22,12 @@ protected_accounts:
 
 # LLM Router & CPU-only NUC 13 Pro defaults (local | api | hybrid)
 llm_profile: local
-llm_timeout_sec: 240
+llm_timeout_sec: 600
 ollama_num_ctx: 16384
 ollama_num_ctx_agent: 16384
 ollama_num_ctx_triage: 16384
-ollama_num_ctx_verifier: 4096
-ollama_verifier_ctx_escalate_tokens: 3200
+ollama_num_ctx_verifier: 8192
+ollama_verifier_ctx_escalate_tokens: 7000
 ollama_use_gbnf_schema: true
 ollama_num_predict_verifier: 256
 ollama_num_predict_agent: 1536

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import logging
+import math
 import os
 import re
 import time
@@ -11,6 +13,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 import httpx
 
@@ -21,6 +24,9 @@ VALID_PROVIDERS: frozenset[str] = frozenset({"ollama", "openai_compat", "gemini"
 DEFAULT_OLLAMA_URL = "http://127.0.0.1:11434"
 DEFAULT_OPENAI_URL = "https://api.openai.com/v1"
 DEFAULT_GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta"
+VERIFIER_SLOW_PREFILL_WARN_TOKENS = 3500
+
+logger = logging.getLogger(__name__)
 
 _THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.IGNORECASE | re.DOTALL)
 _CODE_FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)\s*```", re.IGNORECASE | re.DOTALL)
@@ -36,7 +42,7 @@ def _parse_bool(value: str | bool | None, default: bool = True) -> bool:
 
 def _estimate_tokens(payload: Any) -> int:
     text = payload if isinstance(payload, str) else json.dumps(payload, ensure_ascii=False)
-    return max(1, len(text) // 4)
+    return max(1, math.ceil(len(text) / 1.4))
 
 
 def _env_nonempty(key: str) -> str | None:
@@ -45,6 +51,15 @@ def _env_nonempty(key: str) -> str | None:
         return None
     stripped = val.strip()
     return stripped if stripped else None
+
+
+def _is_local_base_url(url: str) -> bool:
+    """Return True if base_url targets loopback (127.0.0.1 / localhost / ::1)."""
+    try:
+        host = (urlparse(url).hostname or "").strip().lower()
+    except Exception:
+        return False
+    return host in {"127.0.0.1", "localhost", "::1"}
 
 
 def extract_clean_json(text: str) -> str:
@@ -202,12 +217,12 @@ class OllamaLLMClient:
             raise ValueError(
                 f"Invalid LLM_PROFILE={self.llm_profile!r}; expected one of {sorted(VALID_PROFILES)}"
             )
+        cfg = load_settings()
         self.timeout_sec: float = (
             float(timeout_sec)
             if timeout_sec is not None
-            else float(os.getenv("LLM_TIMEOUT_SEC", "240"))
+            else float(os.getenv("LLM_TIMEOUT_SEC", str(cfg.llm_timeout_sec)))
         )
-        cfg = load_settings()
         env_num_ctx = _env_nonempty("OLLAMA_NUM_CTX")
         self.num_ctx: int | None = (
             int(num_ctx)
@@ -297,14 +312,22 @@ class OllamaLLMClient:
             return base_ctx, False
 
         est_tokens = _estimate_tokens(messages or [])
+        if est_tokens > VERIFIER_SLOW_PREFILL_WARN_TOKENS:
+            logger.warning(
+                "Verifier estimated prompt tokens (%d) > %d; CPU prefill on local Ollama may be slow.",
+                est_tokens,
+                VERIFIER_SLOW_PREFILL_WARN_TOKENS,
+            )
+
         threshold = self.verifier_ctx_escalate_tokens
         if base_ctx <= 4096:
-            if est_tokens <= threshold:
+            low_thresh = min(threshold, 3200)
+            if est_tokens <= low_thresh:
                 return base_ctx, False
-            if est_tokens <= max(threshold * 2, 6400):
+            if est_tokens <= max(threshold, 6400):
                 return 8192, True
             return 16384, True
-        if base_ctx <= 8192 and est_tokens > max(threshold * 2, int(base_ctx * 0.78)):
+        if base_ctx <= 8192 and est_tokens > threshold:
             return 16384, True
         return base_ctx, False
 
@@ -413,45 +436,87 @@ class OllamaLLMClient:
             messages=msg_list,
             override_num_ctx=num_ctx,
         )
+        est_prompt_tokens = _estimate_tokens(msg_list)
+        slow_prefill_warning = (
+            role.strip().lower() == "verifier"
+            and est_prompt_tokens > VERIFIER_SLOW_PREFILL_WARN_TOKENS
+        )
         start = time.perf_counter()
 
+        timings_info: dict[str, Any] | None = None
         if self.mock_mode:
             provider = "mock"
             resolved_model = model or _env_nonempty("AGENT_MODEL") or "mock-model"
             result = self._build_mock_response(role=role, messages=msg_list)
-            prompt_tokens = _estimate_tokens(msg_list)
+            prompt_tokens = est_prompt_tokens
             completion_tokens = _estimate_tokens(result)
         else:
             route = self.resolve_route(role=role, model=model)
             provider = route.provider
             resolved_model = route.model
-            if provider == "ollama":
-                result, prompt_tokens, completion_tokens = self._call_ollama(
-                    route=route,
-                    messages=msg_list,
+            try:
+                if provider == "ollama":
+                    result, prompt_tokens, completion_tokens = self._call_ollama(
+                        route=route,
+                        messages=msg_list,
+                        temperature=temperature,
+                        json_schema=json_schema,
+                        think=think,
+                        expect_json=expect_json,
+                        num_predict=resolved_num_predict,
+                        num_ctx_used=num_ctx_used,
+                    )
+                elif provider == "openai_compat":
+                    result, prompt_tokens, completion_tokens, timings_info = self._call_openai_compat(
+                        route=route,
+                        messages=msg_list,
+                        temperature=temperature,
+                        json_schema=json_schema,
+                        think=think,
+                        expect_json=expect_json,
+                        num_predict=resolved_num_predict,
+                    )
+                else:
+                    result, prompt_tokens, completion_tokens = self._call_gemini(
+                        route=route,
+                        messages=msg_list,
+                        temperature=temperature,
+                        expect_json=expect_json,
+                        num_predict=resolved_num_predict,
+                    )
+            except (httpx.ReadTimeout, httpx.HTTPStatusError, httpx.HTTPError) as exc:
+                latency_ms = round((time.perf_counter() - start) * 1000.0, 2)
+                http_status: int | None = None
+                err_msg = str(exc)
+                if isinstance(exc, httpx.HTTPStatusError) and exc.response is not None:
+                    http_status = exc.response.status_code
+                    err_msg = exc.response.text or err_msg
+                self._append_log(
+                    role=role,
+                    model=resolved_model,
                     temperature=temperature,
-                    json_schema=json_schema,
-                    think=think,
-                    expect_json=expect_json,
+                    prompt_tokens=est_prompt_tokens,
+                    completion_tokens=0,
+                    latency_ms=latency_ms,
+                    mock_mode=self.mock_mode,
+                    llm_profile=self.llm_profile,
+                    provider=provider,
                     num_predict=resolved_num_predict,
                     num_ctx_used=num_ctx_used,
+                    num_ctx_escalated=num_ctx_escalated,
+                    use_gbnf_schema=self.use_gbnf_schema,
+                    response={},
+                    params={"think": think, "has_json_schema": json_schema is not None},
+                    cache_hit=cache_hit,
+                    votes=votes,
+                    status="error",
+                    error_type=type(exc).__name__,
+                    http_status=http_status,
+                    error_message=err_msg[:300],
+                    estimated_prompt_tokens=est_prompt_tokens,
+                    slow_prefill_warning=slow_prefill_warning,
                 )
-            elif provider == "openai_compat":
-                result, prompt_tokens, completion_tokens = self._call_openai_compat(
-                    route=route,
-                    messages=msg_list,
-                    temperature=temperature,
-                    expect_json=expect_json,
-                    num_predict=resolved_num_predict,
-                )
-            else:
-                result, prompt_tokens, completion_tokens = self._call_gemini(
-                    route=route,
-                    messages=msg_list,
-                    temperature=temperature,
-                    expect_json=expect_json,
-                    num_predict=resolved_num_predict,
-                )
+                raise
 
         latency_ms = round((time.perf_counter() - start) * 1000.0, 2)
         self._append_log(
@@ -472,6 +537,10 @@ class OllamaLLMClient:
             params={"think": think, "has_json_schema": json_schema is not None},
             cache_hit=cache_hit,
             votes=votes,
+            status="ok",
+            estimated_prompt_tokens=est_prompt_tokens,
+            slow_prefill_warning=slow_prefill_warning,
+            timings=timings_info,
         )
         return result
 
@@ -530,10 +599,13 @@ class OllamaLLMClient:
         route: RouteTarget,
         messages: list[dict[str, Any]],
         temperature: float,
-        expect_json: bool,
-        num_predict: int,
-    ) -> tuple[dict[str, Any], int, int]:
-        if not route.api_key:
+        json_schema: dict[str, Any] | None = None,
+        think: bool = False,
+        expect_json: bool = True,
+        num_predict: int = 1024,
+    ) -> tuple[dict[str, Any], int, int, dict[str, Any] | None]:
+        is_local = _is_local_base_url(route.base_url)
+        if not route.api_key and not is_local:
             raise ValueError(
                 f"Missing API key for openai_compat provider (profile={route.profile}, model={route.model})"
             )
@@ -544,11 +616,26 @@ class OllamaLLMClient:
             "temperature": temperature,
             "max_tokens": num_predict,
         }
-        if expect_json:
+        if isinstance(json_schema, dict) and self.use_gbnf_schema:
+            payload["response_format"] = {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "soc_schema",
+                    "strict": True,
+                    "schema": inline_json_schema(json_schema),
+                },
+            }
+        elif expect_json:
             payload["response_format"] = {"type": "json_object"}
 
+        if think is False:
+            payload["chat_template_kwargs"] = {"enable_thinking": False}
+
         url = f"{route.base_url}/chat/completions"
-        headers = {"Authorization": f"Bearer {route.api_key}", "Content-Type": "application/json"}
+        headers: dict[str, str] = {"Content-Type": "application/json"}
+        if route.api_key:
+            headers["Authorization"] = f"Bearer {route.api_key}"
+
         client = self._get_http_client()
         response = client.post(url, json=payload, headers=headers)
         response.raise_for_status()
@@ -558,10 +645,40 @@ class OllamaLLMClient:
         raw_content = choices[0].get("message", {}).get("content", "") if choices else ""
         parsed = parse_llm_json(raw_content)
 
+        raw_timings = data.get("timings")
+        timings_info: dict[str, Any] | None = None
+        if isinstance(raw_timings, dict):
+            extracted: dict[str, Any] = {}
+            for key in (
+                "prompt_n",
+                "prompt_ms",
+                "prompt_per_second",
+                "predicted_n",
+                "predicted_ms",
+                "predicted_per_second",
+                "cache_n",
+            ):
+                if raw_timings.get(key) is not None:
+                    extracted[key] = raw_timings[key]
+            if extracted:
+                timings_info = extracted
+
         usage = data.get("usage") or {}
-        prompt_tokens = int(usage.get("prompt_tokens") or _estimate_tokens(messages))
-        completion_tokens = int(usage.get("completion_tokens") or _estimate_tokens(parsed))
-        return parsed, prompt_tokens, completion_tokens
+        timings_prompt_total = (
+            int(raw_timings.get("cache_n") or 0) + int(raw_timings.get("prompt_n") or 0)
+            if isinstance(raw_timings, dict)
+            else 0
+        )
+        timings_pred_total = (
+            int(raw_timings.get("predicted_n") or 0) if isinstance(raw_timings, dict) else 0
+        )
+        prompt_tokens = int(
+            usage.get("prompt_tokens") or timings_prompt_total or _estimate_tokens(messages)
+        )
+        completion_tokens = int(
+            usage.get("completion_tokens") or timings_pred_total or _estimate_tokens(parsed)
+        )
+        return parsed, prompt_tokens, completion_tokens, timings_info
 
     def _call_gemini(
         self,
@@ -719,11 +836,19 @@ class OllamaLLMClient:
         params: dict[str, Any],
         cache_hit: bool,
         votes: int | None,
+        status: str = "ok",
+        error_type: str | None = None,
+        http_status: int | None = None,
+        error_message: str | None = None,
+        estimated_prompt_tokens: int | None = None,
+        slow_prefill_warning: bool = False,
+        timings: dict[str, Any] | None = None,
     ) -> None:
         self.log_dir.mkdir(parents=True, exist_ok=True)
         serialized = json.dumps(response, ensure_ascii=False)
-        record = {
+        record: dict[str, Any] = {
             "timestamp": datetime.now(timezone.utc).isoformat(),
+            "status": status,
             "role": role,
             "model": model,
             "llm_profile": llm_profile,
@@ -734,6 +859,9 @@ class OllamaLLMClient:
             "num_ctx_escalated": num_ctx_escalated,
             "use_gbnf_schema": use_gbnf_schema,
             "prompt_tokens": prompt_tokens,
+            "estimated_prompt_tokens": (
+                estimated_prompt_tokens if estimated_prompt_tokens is not None else prompt_tokens
+            ),
             "completion_tokens": completion_tokens,
             "latency_ms": latency_ms,
             "mock_mode": mock_mode,
@@ -741,7 +869,19 @@ class OllamaLLMClient:
             "params": params,
             "cache_hit": cache_hit,
             "votes": votes,
+            "slow_prefill_warning": slow_prefill_warning,
         }
+        if timings:
+            record["timings"] = timings
+            for tkey in ("prompt_ms", "predicted_ms", "prompt_per_second", "predicted_per_second", "cache_n"):
+                if tkey in timings:
+                    record[tkey] = timings[tkey]
+        if error_type is not None:
+            record["error_type"] = error_type
+        if http_status is not None:
+            record["http_status"] = http_status
+        if error_message is not None:
+            record["error_message"] = error_message
         with self.log_file.open("a", encoding="utf-8") as handle:
             handle.write(json.dumps(record, ensure_ascii=False) + "\n")
 

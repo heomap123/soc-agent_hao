@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import logging
+import math
 import sqlite3
 import subprocess
 import sys
@@ -13,15 +15,24 @@ from typing import Any
 import httpx
 import pytest
 
-from agent.llm_client import OllamaLLMClient
-from collectors.es_client import InMemoryESClient
+from agent.llm_client import OllamaLLMClient, _estimate_tokens
+from agent.loop import (
+    run_agent_investigation,
+    run_cf2_baseline,
+    run_repair_turn,
+)
+from collectors.alert_reader import AlertReader
+from collectors.es_client import InMemoryESClient, create_es_client
 from config.loader import PROJECT_ROOT, load_settings
-from config.schemas import Claim, EvidenceRef
+from config.schemas import Claim, EvidenceRef, RepairMessage
 from eval.metrics.chain_metrics import (
     compute_cost_metrics_K1,
     compute_quote_match_mode_counts,
     compute_sigma_lite_stats,
 )
+from tools.registry import ToolRegistry
+from tools.sandbox import ToolSandbox, ToolSandboxError
+from triage.report import generate_triage_report
 from verify.cache import VerifierCache, compute_artifact_hash
 from verify.l2_llm import VERIFIER_SYSTEM_PROMPT, verify_claim_l2_llm
 
@@ -29,8 +40,9 @@ from verify.l2_llm import VERIFIER_SYSTEM_PROMPT, verify_claim_l2_llm
 def test_role_based_num_ctx_and_verifier_auto_escalation_via_mock_transport(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Agent=16384, Triage=16384, Verifier=4096 with conservative auto-escalation 4096 -> 8192 -> 16384."""
+    """Agent=16384, Triage=16384, Verifier=8192 with conservative auto-escalation 8192 -> 16384 (>7000 est tok) & slow prefill warning (>3500)."""
     seen_payloads: list[dict[str, Any]] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -48,25 +60,30 @@ def test_role_based_num_ctx_and_verifier_auto_escalation_via_mock_transport(
     monkeypatch.delenv("OLLAMA_NUM_CTX_TRIAGE", raising=False)
     monkeypatch.delenv("OLLAMA_NUM_CTX_VERIFIER", raising=False)
 
-    with OllamaLLMClient(log_dir=tmp_path / "logs", transport=httpx.MockTransport(handler)) as client:
-        assert client.config_warnings == []
-        client.chat(messages=[{"role": "user", "content": "agent short"}], role="agent")
-        client.chat(messages=[{"role": "user", "content": "triage short"}], role="triage")
-        client.chat(messages=[{"role": "user", "content": "verifier short"}], role="verifier")
-        # Medium verifier prompt (~4000 est tokens > 3200 threshold) -> escalate to 8192
-        client.chat(messages=[{"role": "user", "content": "x" * 16000}], role="verifier")
-        # Large verifier prompt (~7500 est tokens > 6400 threshold) -> escalate to 16384
-        client.chat(messages=[{"role": "user", "content": "y" * 30000}], role="verifier")
+    with caplog.at_level(logging.WARNING, logger="agent.llm_client"):
+        with OllamaLLMClient(log_dir=tmp_path / "logs", transport=httpx.MockTransport(handler)) as client:
+            assert client.config_warnings == []
+            client.chat(messages=[{"role": "user", "content": "agent short"}], role="agent")
+            client.chat(messages=[{"role": "user", "content": "triage short"}], role="triage")
+            client.chat(messages=[{"role": "user", "content": "verifier short"}], role="verifier")
+            # Medium verifier prompt (~4300 est tok > 3500 slow-prefill warn, <= 7000 escalate) -> stays 8192 + warns
+            client.chat(messages=[{"role": "user", "content": "x" * 6000}], role="verifier")
+            # Large verifier prompt (~8600 est tok > 7000 escalate threshold) -> escalate 8192 -> 16384
+            client.chat(messages=[{"role": "user", "content": "y" * 12000}], role="verifier")
 
     ctx_values = [p["options"]["num_ctx"] for p in seen_payloads]
-    assert ctx_values == [16384, 16384, 4096, 8192, 16384]
+    assert ctx_values == [16384, 16384, 8192, 8192, 16384]
+    # Confirm runtime never injects dynamic options.num_thread
+    assert all("num_thread" not in p["options"] for p in seen_payloads)
+    assert any("3500" in rec.message for rec in caplog.records)
 
     logs = [
         json.loads(line)
         for line in (tmp_path / "logs" / "llm_calls.jsonl").read_text(encoding="utf-8").splitlines()
     ]
-    assert [entry["num_ctx_used"] for entry in logs] == [16384, 16384, 4096, 8192, 16384]
-    assert [entry["num_ctx_escalated"] for entry in logs] == [False, False, False, True, True]
+    assert [entry["num_ctx_used"] for entry in logs] == [16384, 16384, 8192, 8192, 16384]
+    assert [entry["num_ctx_escalated"] for entry in logs] == [False, False, False, False, True]
+    assert [entry["slow_prefill_warning"] for entry in logs] == [False, False, False, True, True]
     assert all(entry["use_gbnf_schema"] is True for entry in logs)
 
 
@@ -320,10 +337,10 @@ def test_bench_ollama_nuc_reads_settings_defaults_and_supports_threads_and_compa
     data = json.loads(proc.stdout)
     assert data["dry_run"] is True
     assert data["agent_num_ctx"] == 16384
-    assert data["verifier_num_ctx"] == 4096
+    assert data["verifier_num_ctx"] == 8192
     assert data["num_ctx"] == 16384
     assert data["interleaved"]["agent"]["num_ctx"] == 16384
-    assert data["interleaved"]["verifier"]["num_ctx"] == 4096
+    assert data["interleaved"]["verifier"]["num_ctx"] == 8192
     assert [row["num_thread"] for row in data["thread_sweep"]] == [4, 6, 8, 12]
     assert data["format_comparison"]["enabled"] is True
     assert data["format_comparison"]["schema_checks"]["has_anyOf"] is True
@@ -331,11 +348,152 @@ def test_bench_ollama_nuc_reads_settings_defaults_and_supports_threads_and_compa
 
 
 def test_phase9_settings_contract_preserves_phase1_to_8_defaults() -> None:
-    """Confirm new Phase 09 settings keys load cleanly while preserving frozen Phase 1-8 values."""
+    """Confirm new Phase 09 / M05 pre-live settings keys load cleanly while preserving frozen Phase 1-8 values."""
     cfg = load_settings()
+    assert cfg.llm_timeout_sec == 600.0
     assert cfg.ollama_num_ctx == 16384
     assert cfg.ollama_num_ctx_agent == 16384
     assert cfg.ollama_num_ctx_triage == 16384
-    assert cfg.ollama_num_ctx_verifier == 4096
-    assert cfg.ollama_verifier_ctx_escalate_tokens == 3200
+    assert cfg.ollama_num_ctx_verifier == 8192
+    assert cfg.ollama_verifier_ctx_escalate_tokens == 7000
+    assert cfg.ollama_num_predict_agent == 1536
     assert cfg.ollama_use_gbnf_schema is True
+
+
+def test_estimate_tokens_uses_ceil_div_1_4_and_returns_int() -> None:
+    """_estimate_tokens() must return int via math.ceil(len(text) / 1.4), never float."""
+    sample = "a" * 8743
+    est = _estimate_tokens(sample)
+    assert type(est) is int
+    assert est == math.ceil(8743 / 1.4)
+    assert est == 6245
+    assert type(_estimate_tokens("")) is int
+    assert _estimate_tokens("") == 1
+
+
+def test_llm_client_logs_read_timeout_and_http_400_then_reraises(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ReadTimeout and HTTPStatusError (400) must be logged to llm_calls.jsonl before re-raising."""
+    monkeypatch.setenv("LLM_MOCK_MODE", "false")
+    monkeypatch.setenv("LLM_PROFILE", "local")
+
+    def timeout_handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ReadTimeout("simulated timeout", request=request)
+
+    def bad_request_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            400,
+            json={"error": "the prompt is longer than the context length currently available"},
+            request=request,
+        )
+
+    log_dir = tmp_path / "err_logs"
+    with OllamaLLMClient(log_dir=log_dir, transport=httpx.MockTransport(timeout_handler)) as c_to:
+        with pytest.raises(httpx.ReadTimeout):
+            c_to.chat(messages=[{"role": "user", "content": "slow prompt"}], role="agent")
+
+    with OllamaLLMClient(log_dir=log_dir, transport=httpx.MockTransport(bad_request_handler)) as c_400:
+        with pytest.raises(httpx.HTTPStatusError):
+            c_400.chat(messages=[{"role": "user", "content": "too long prompt"}], role="verifier")
+
+    entries = [
+        json.loads(line)
+        for line in (log_dir / "llm_calls.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    assert len(entries) == 2
+
+    assert entries[0]["status"] == "error"
+    assert entries[0]["error_type"] == "ReadTimeout"
+    assert entries[0]["completion_tokens"] == 0
+    assert entries[0]["estimated_prompt_tokens"] >= 1
+    assert entries[0]["latency_ms"] >= 0.0
+
+    assert entries[1]["status"] == "error"
+    assert entries[1]["error_type"] == "HTTPStatusError"
+    assert entries[1]["http_status"] == 400
+    assert "longer than the context length" in entries[1]["error_message"]
+
+
+def test_runtime_call_sites_wire_inlined_json_schema_and_sandbox_still_blocks_extra_logon_params() -> None:
+    """Step 3 Agent, Repair, CF2, L2-LLM Verifier, and Step 6 Triage pass inlined json_schema when ollama_use_gbnf_schema=True."""
+    captured_schemas: list[tuple[str, dict[str, Any] | None]] = []
+
+    class SchemaSpyLLM:
+        use_gbnf_schema = True
+
+        def chat(
+            self,
+            model: str | None = None,
+            messages: list[dict[str, Any]] | None = None,
+            temperature: float = 0.0,
+            json_schema: dict[str, Any] | None = None,
+            think: bool = False,
+            role: str = "agent",
+            cache_hit: bool = False,
+            votes: int | None = None,
+        ) -> dict[str, Any]:
+            captured_schemas.append((role, json_schema))
+            if role == "verifier":
+                return {
+                    "label": "supported",
+                    "confidence_level": "high",
+                    "reason": "ok",
+                    "actual_values": {},
+                }
+            if role == "triage":
+                return {"priority": "high", "summary": "ok", "recommended_actions": []}
+            return {"status": "final", "claims": [], "revisions": {}, "summary": "ok"}
+
+    es = create_es_client(mock_mode=True)
+    alerts = AlertReader(es).read_alerts()
+    chain_a = [a for a in alerts if a.alert_id.startswith("ALT-S2-A")]
+    spy = SchemaSpyLLM()
+
+    # 1. Step 3 Agent
+    run_agent_investigation(chain_a, [], spy, ToolRegistry(es, sandbox=ToolSandbox()))
+    # 2. Repair Turn
+    dummy_claim = Claim(
+        claim_id="C-1",
+        evidence=[EvidenceRef(index="winlogbeat-8.19.0", log_id="log-a1-proc", quotes={"process.name": "powershell.exe"})],
+        fields={"technique_id": "T1059.001"},
+        type="inference",
+        subtype="technique",
+        text="PowerShell execution",
+    )
+    run_repair_turn(
+        [dummy_claim],
+        [RepairMessage(claim_id="C-1", label="unsupported", reason="fix", actual_values={}, allowed=["revise", "withdraw"])],
+        spy,
+        ToolRegistry(es, sandbox=ToolSandbox()),
+    )
+    # 3. CF2 Baseline
+    run_cf2_baseline(chain_a, [], spy)
+    # 4. L2-LLM Verifier
+    doc = es.get("winlogbeat-8.19.0", "log-a1-proc")
+    verify_claim_l2_llm(dummy_claim, [doc], spy, cache=VerifierCache(":memory:"))
+    # 5. Step 6 Triage
+    generate_triage_report([], [], spy, verify_enabled=False)
+
+    assert len(captured_schemas) == 5
+    for role_name, schema in captured_schemas:
+        assert isinstance(schema, dict), f"Expected dict json_schema for {role_name}"
+        dumped = json.dumps(schema)
+        assert "$defs" not in dumped
+        assert "$ref" not in dumped
+
+    # Agent, Repair, CF2 schemas must enforce the 8 valid Claim.subtype values
+    for idx in (0, 1, 2):
+        dumped = json.dumps(captured_schemas[idx][1])
+        assert "process_execution" in dumped
+        assert "same_chain" in dumped
+        assert "technique" in dumped
+
+    # Verify ToolSandbox still strictly forbids start_utc/end_utc on get_logon_sessions (K4 unchanged)
+    sb = ToolSandbox()
+    with pytest.raises(ToolSandboxError):
+        sb.validate_call(
+            "get_logon_sessions",
+            {"host": "srv01", "logon_id": "0x9f8e7", "start_utc": "2026-12-24T08:00:00Z"},
+        )

@@ -1,6 +1,6 @@
-# ARCHITECTURE — `soc-agent` (V4 — Phase 01 → Phase 10)
+# ARCHITECTURE — `soc-agent` (V4.1 — Phase 01 → Phase 11C Option B)
 
-> **Nguồn đối chiếu:** Kiểm tra trực tiếp mã nguồn tại `d:/soc-agent/` và `config/settings.yaml` (mốc V4 Pre-Live).
+> **Nguồn đối chiếu:** Kiểm tra trực tiếp mã nguồn tại `d:/soc-agent/` và `config/settings.yaml` (mốc `v4.1-m05-opt`).
 
 ---
 
@@ -16,7 +16,7 @@ flowchart TD
     ALIAS -->|"CF4 (có kiểm chứng)"| L1["Bước 4a - L1 (0 token): Schema, tồn tại log_id, seen_log_ids, quotes (raw -> sanitized_projection chỉ khi S(x)!=x, ghi quote_match_mode), MITRE offline (23 kỹ thuật)"]
     L1 -->|"Pass (structured subtype)"| L2R["Bước 4b - L2-Rules (0 token, ưu tiên tuyệt đối): process, logon, net, file, time_order ±2s, same_chain"]
     L1 -->|"Pass (technique)"| SIGMA["Bước 4c - Sigma-Lite (0 token): Negative Filter + Positive Fast-Confirm (T1003.001, T1110 + Scoped Alert-Evidence Binding qua build_alert_metadata)"]
-    SIGMA -->|"None (ca mơ hồ)"| L2L["Bước 4d - L2-LLM độc lập: MITRE Checklist + Artifact-Hashed SQLite Cache (SHA-256) + Shared Log Prefix + Role num_ctx (4096->8192->16384) + Early-Stopping SC (1->2->3 phiếu)"]
+    SIGMA -->|"None (ca mơ hồ)"| L2L["Bước 4d - L2-LLM độc lập: 59 trường VERIFIER_ECS_FIELDS + MITRE Checklist + Artifact-Hashed SQLite Cache (SHA-256) + Shared Log Prefix + Claim Clustering + Role num_ctx (8192->16384) + Early-Stopping SC (1->2->3 phiếu)"]
     L1 -->|"Pass (intent_severity)"| L2L
     L1 -->|"Fail"| REP["Single-Pass Repair (<=1 lần/claim, <=2 vòng tool, 1-pass boundary regex mask ngược real_to_alias L01.. -> vẫn lỗi thì withdrawn)"]
     L2R -->|"unsupported / contradicted"| REP
@@ -60,22 +60,22 @@ d:/soc-agent/
 │   ├── helper_tools.py          # 3 helper: get_alert, get_network_links, lookup_attack
 │   └── registry.py              # ToolRegistry
 ├── agent/
-│   ├── llm_client.py            # LLM Router 3 chế độ (local/api/hybrid), Role-based num_ctx (16384/16384/4096 + auto-escalation 4096->8192->16384), same-model mismatch warning, ollama_use_gbnf_schema toggle, Keep-Alive, num_predict, inline_json_schema, extract_clean_json, K1 JSONL (num_ctx_used, num_ctx_escalated, use_gbnf_schema)
+│   ├── llm_client.py            # LLM Router 3 chế độ (local/api/hybrid), Dual llama-server openai_compat (response_format JSON Schema, enable_thinking:false, localhost no-key, timings), Role-based num_ctx (16384/16384/8192 + escalation), ceil(len/1.4) token estimator, GBNF toggle, Keep-Alive, K1 JSONL (log cả lỗi timeout/HTTP 400)
 │   ├── security.py              # XML-Nonce Isolation, sanitize_untrusted_text, sanitize_tsv_cell, detect_injection_indicators
-│   ├── prompts.py               # Prompt hệ thống tĩnh 100% (KV Cache Prefix Lock, bất biến CF3 == CF4)
-│   ├── loop.py                  # Bước 3 Agent Loop, Briefing, Micro-Playbook, Seed Context, Dup Guard, Repair Turn (alias-masked), CF2, Paired CF3/CF4 (truyền alert_metadata đủ R1, re-verify & Bước 6)
+│   ├── prompts.py               # Prompt hệ thống tĩnh 100% (KV Cache Prefix Lock, bất biến CF3 == CF4, hướng dẫn nén đầu ra Bước 3)
+│   ├── loop.py                  # Bước 3 Agent Loop, TSV Briefing + 1 Micro-Playbook + Seed Logs, Claim Clustering, Dup Guard, Repair Turn (alias-masked), CF2, Paired CF3/CF4 (truyền alert_metadata đủ R1, re-verify & Bước 6)
 │   └── repair.py                # Re-export từ verify/repair.py
 ├── verify/
 │   ├── l1_structure.py          # L1 (0 token): schema, log_id, seen_log_ids, Sanitized-Projection Equivalence Check (quote_match_mode="raw"|"sanitized_projection"|None), MITRE offline
 │   ├── l2_rules.py              # L2-Rules (6 structured subtypes) + build_alert_metadata() + Sigma-Lite (Scoped Alert-Evidence Binding cho T1110)
 │   ├── cache.py                 # Deterministic SQLite Cache (SHA-256 + compute_artifact_hash cho prompt/provider/model/GBNF/MITRE)
-│   ├── l2_llm.py                # L2-LLM độc lập: MITRE behavioral checklist, Artifact-Hashed Cache, Shared Log Prefix Caching, Early-Stopping SC
+│   ├── l2_llm.py                # L2-LLM độc lập: 59 trường VERIFIER_ECS_FIELDS + extra_cited_field_values, MITRE behavioral checklist, Artifact-Hashed Cache, Shared Log Prefix Caching, Early-Stopping SC (VERIFIER_PROMPT_VERSION=v1.1)
 │   ├── repair.py                # Single-Pass RepairManager + 1-pass boundary regex mask_real_ids_with_aliases / alias_repair_message / alias_claim_log_ids
 │   └── pipeline.py              # VerificationPipeline: L1 -> L2-Rules -> Sigma-Lite -> L2-LLM + Repair (truyền alert_metadata & giữ quote_match_mode)
 ├── triage/
-│   └── report.py                # Bước 6: Triage report, tái kiểm chứng extra_claims (_id thật + alert_metadata), SOAR 3 bậc + rollback_plan
+│   └── report.py                # Bước 6: Compact Triage input (không mutate chains), tái kiểm chứng extra_claims (_id thật + alert_metadata), SOAR 3 bậc + rollback_plan
 ├── eval/
-│   ├── harness.py               # CLI chạy CF1–CF4 (--mock, --n-runs, --stage-wise), get_git_metadata(), compute_config_hash(), run_manifest.json (tách biệt hoàn toàn khỏi blind_labeling_package.jsonl)
+│   ├── harness.py               # CLI chạy CF1–CF4 (--mock, --n-runs, --stage-wise Stage 4a/4b), get_git_metadata(), compute_config_hash(), compute_prompt_bundle_hash(), run_manifest.json (tách biệt hoàn toàn khỏi blind_labeling_package.jsonl)
 │   ├── sampling.py              # Stratified Sampling tiền đăng ký (seed=2026) & gói gán nhãn mù
 │   ├── labeling/blind_label_ui.py # Blind Labeling Tool (FastAPI + Jinja2 + SQLite + Cohen's kappa)
 │   └── metrics/                 # claim_metrics.py, chain_metrics.py (K1 Cold/Warm latency, sigma_lite_stats, quote_match_mode_counts), stats.py (thuần Python)
@@ -84,9 +84,9 @@ d:/soc-agent/
 │   ├── soar_mock.py             # Điều phối SOAR mock/live
 │   └── soar/                    # soar_block.py (NET01 SSH), soar_disable_user.py (DC01 WinRM HTTPS)
 ├── scripts/
-│   ├── bench_ollama_nuc.py      # Smoke-test & Benchmark Ollama (đọc 16384/4096 từ settings.yaml, --threads, --compare-gbnf, --dry-run)
+│   ├── bench_ollama_nuc.py      # Smoke-test & Benchmark Ollama (đọc 16384/8192 từ settings.yaml, --threads, --compare-gbnf, --dry-run)
 │   └── smoke_live_check.py      # Live Smoke-Test Gate Kit mã hóa ngưỡng Review V3 (PASS/FAIL/UNMEASURED, --mock, --evaluate-logs, --check-es/ollama/soar)
-├── tests/                       # 73 offline tests (test_phase1..10, test_phase7_fixes, test_llm_router)
+├── tests/                       # 85 offline tests (test_phase1..10, test_phase7_fixes, test_llm_router, test_phase11_perf_opt)
 └── docs/
     ├── archive/                 # Lưu vết lịch sử Phase 1–7 & Handoff V1
     └── project-evolution/       # Nguồn tài liệu chính từ V2 → V4
@@ -129,10 +129,10 @@ Tất cả 6 schema đều dùng `ConfigDict(extra="forbid")`:
 
 ## 5. LLM Router 3 chế độ, Role-based `num_ctx` & Artifact-Hashed Cache
 
-- **LLM Router (`agent/llm_client.py`):** Hỗ trợ `LLM_MOCK_MODE=true` (ưu tiên cao nhất) và `LLM_PROFILE` ∈ `local` | `api` | `hybrid` cho 3 backend thuần `httpx` (`ollama`, `openai_compat`, `gemini`), HTTP Keep-Alive, `extract_clean_json()`.
-- **Role-based `num_ctx` (`EVO-12` modified):** `agent=16384`, `triage=16384` (tránh reload runner khi dùng chung `qwen3.6:35b-a3b`), `verifier=4096` với auto-escalation bảo thủ (`4096 -> 8192 -> 16384` theo ngưỡng `3200` token) và cảnh báo `UserWarning` nếu `triage`/`agent` trùng model Ollama nhưng lệch `num_ctx`.
-- **GBNF Switch (`EVO-13b`):** `ollama_use_gbnf_schema: true` (khi `false` tự fallback `format="json"`), ghi log `num_ctx_used`, `num_ctx_escalated`, `use_gbnf_schema` vào `logs/llm_calls.jsonl`.
-- **Artifact-Hashed SQLite Cache (`EVO-13a`):** Khóa SHA-256 băm kèm `compute_artifact_hash(prompt_ver, VERIFIER_SYSTEM_PROMPT, provider, model, use_gbnf_schema, mitre_entry)` giúp vô hiệu hóa chính xác phạm vi khi chỉnh sửa checklist MITRE hoặc đổi model/prompt.
+- **LLM Router (`agent/llm_client.py`):** Hỗ trợ `LLM_MOCK_MODE=true` (ưu tiên cao nhất) và `LLM_PROFILE` ∈ `local` | `api` | `hybrid` cho 3 backend thuần `httpx` (`ollama`, `openai_compat`, `gemini`), HTTP Keep-Alive, `extract_clean_json()`. Tại Phase 11C Option B, `_call_openai_compat()` hỗ trợ đầy đủ **Dual `llama-server` bất đối xứng** trên M05 (`:11435` Qwen CPU `-t 2 -tb 2 d=3` + `:11436` Gemma Vulkan 64 EU `d=3`): `response_format` JSON Schema, `chat_template_kwargs={"enable_thinking": false}`, không cần `api_key` trên `127.0.0.1`/`localhost`, và parse khối `timings` (`prompt_ms`, `predicted_ms`, `predicted_per_second`, `cache_n`) vào `logs/llm_calls.jsonl`.
+- **Role-based `num_ctx` (`EVO-12` + Pre-11 Patch):** `agent=16384`, `triage=16384` (tránh reload runner khi dùng chung `qwen3.6:35b-a3b`), `verifier=8192` với auto-escalation bảo thủ (`8192 -> 16384` theo ngưỡng `7000` token, ước lượng bảo thủ `ceil(len/1.4)` cho log mật độ token cao) và cảnh báo `UserWarning` nếu `triage`/`agent` trùng model Ollama nhưng lệch `num_ctx`.
+- **GBNF Switch (`EVO-13b`):** `ollama_use_gbnf_schema: true` (khi `false` tự fallback `format="json"` / `json_object`), ghi log `num_ctx_used`, `num_ctx_escalated`, `use_gbnf_schema` và lỗi `timeout`/`HTTPStatusError` vào `logs/llm_calls.jsonl`.
+- **Artifact-Hashed SQLite Cache (`EVO-13a`):** Khóa SHA-256 băm kèm `compute_artifact_hash(prompt_ver, VERIFIER_SYSTEM_PROMPT, provider, model, use_gbnf_schema, mitre_entry)` giúp vô hiệu hóa chính xác phạm vi khi chỉnh sửa checklist MITRE hoặc đổi model/prompt (`VERIFIER_PROMPT_VERSION = "v1.1"`).
 
 ---
 
@@ -150,12 +150,12 @@ Tất cả 6 schema đều dùng `ConfigDict(extra="forbid")`:
 | | `verifier_temp_primary` | `0.0` |
 | | `verifier_temp_vote` | `0.2` |
 | **LLM Router & NUC 13 Pro** | `llm_profile` | `local` |
-| | `llm_timeout_sec` | `240` |
+| | `llm_timeout_sec` | `600` |
 | | `ollama_num_ctx` | `16384` |
 | | `ollama_num_ctx_agent` | `16384` |
 | | `ollama_num_ctx_triage` | `16384` |
-| | `ollama_num_ctx_verifier` | `4096` |
-| | `ollama_verifier_ctx_escalate_tokens` | `3200` |
+| | `ollama_num_ctx_verifier` | `8192` |
+| | `ollama_verifier_ctx_escalate_tokens` | `7000` |
 | | `ollama_use_gbnf_schema` | `true` |
 | | `ollama_num_predict_verifier` | `256` |
 | | `ollama_num_predict_agent` | `1536` |

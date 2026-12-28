@@ -21,7 +21,7 @@ AVAILABLE READ-ONLY TOOLS (ALLOW-LIST ONLY):
 Core tools:
 1. query_logs_by_entity(entity_type, value, start_utc, end_utc, limit=50)
 2. get_process_tree(host, process_guid, start_utc, end_utc, limit=50)
-3. get_logon_sessions(user=None, host=None, logon_id=None, limit=50)
+3. get_logon_sessions(user=None, host=None, logon_id=None, limit=50)  # NOTE: does NOT accept start_utc or end_utc
 4. get_asset_info(name)
 5. get_threat_intel(ioc)
 Helper tools:
@@ -32,6 +32,10 @@ Helper tools:
 OUTPUT CONTRACT (STRICT JSON OBJECT):
 - To gather more evidence, respond with:
   {"status": "tool_call", "tool_calls": [{"tool": "<tool_name>", "params": {...}}]}
+- Batch 2-3 independent read-only tool calls in a single "tool_calls" array whenever possible.
+- Skip calling tools if SEED EVIDENCE LOGS already provide sufficient evidence for your claims.
+- Keep each claim "text" concise (<= 25 words) while preserving core entities (host, user, process, IP), and keep "summary" <= 60 words.
+- In each evidence[].quotes object, include ONLY 1-3 core ECS fields proving the claim; do NOT drop needed evidence[] entries or essential claim "fields".
 - When ready to conclude, respond with atomic claims backed by exact log citations:
   {
     "status": "final",

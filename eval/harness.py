@@ -18,6 +18,7 @@ from agent.loop import (
     run_paired_cf3_cf4,
     run_repair_turn,
 )
+from agent.prompts import AGENT_SYSTEM_PROMPT, TRIAGE_SYSTEM_PROMPT
 from collectors.alert_reader import AlertReader
 from collectors.es_client import create_es_client
 from config.loader import PROJECT_ROOT, Settings, load_settings
@@ -31,6 +32,11 @@ from tools.registry import ToolRegistry
 from tools.sandbox import ToolSandbox
 from triage.report import generate_triage_report
 from verify.cache import VerifierCache
+from verify.l2_llm import (
+    VERIFIER_ECS_FIELDS,
+    VERIFIER_PROMPT_VERSION,
+    VERIFIER_SYSTEM_PROMPT,
+)
 from verify.l2_rules import build_alert_metadata
 from verify.pipeline import VerificationPipeline
 from verify.repair import REPAIRABLE_LABELS, RepairManager
@@ -92,6 +98,24 @@ def compute_config_hash(settings: Settings) -> str:
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
+def compute_prompt_bundle_hash() -> str:
+    """Compute deterministic SHA-256 over active prompts, verifier version, and VERIFIER_ECS_FIELDS."""
+    payload = {
+        "agent_system_prompt": AGENT_SYSTEM_PROMPT,
+        "triage_system_prompt": TRIAGE_SYSTEM_PROMPT,
+        "verifier_system_prompt": VERIFIER_SYSTEM_PROMPT,
+        "verifier_prompt_version": VERIFIER_PROMPT_VERSION,
+        "verifier_ecs_fields": list(VERIFIER_ECS_FIELDS),
+    }
+    canonical = json.dumps(
+        payload,
+        sort_keys=True,
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
 def _write_jsonl(path: Path, rows: list[dict[str, Any]]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w", encoding="utf-8") as fh:
@@ -114,7 +138,7 @@ def _run_stage_wise_cf3_cf4(
     stage_order: list[str] = []
     batch_items: list[dict[str, Any]] = []
 
-    # STAGE 1: Agent Step 3 round 1 for entire batch (keeps Agent model hot in RAM)
+    # STAGE 1: Agent Step 3 round 1 for entire batch (keeps AGENT_SYSTEM_PROMPT KV cache hot; Triage CF3 deferred to Stage 4b)
     stage_order.append("stage1_agent_round1")
     for inc in prepared_incidents:
         for run_id in range(1, n_runs + 1):
@@ -132,13 +156,6 @@ def _run_stage_wise_cf3_cf4(
                 for l in inc["candidate_links"]
             ]
             cf3_chains = build_attack_chains(inc["alerts"], cf3_links)
-            cf3_report = generate_triage_report(
-                cf3_chains,
-                round1["claims"],
-                llm_client,
-                verify_enabled=False,
-                settings=cfg,
-            )
             batch_items.append(
                 {
                     "inc": inc,
@@ -148,11 +165,10 @@ def _run_stage_wise_cf3_cf4(
                     "seen_log_ids": set(round1["seen_log_ids"]),
                     "alert_metadata": build_alert_metadata(inc["alerts"]),
                     "cf3_chains": cf3_chains,
-                    "cf3_report": cf3_report,
                 }
             )
 
-    # STAGE 2: Verifier Step 4 (L1 + L2-Rules + Sigma-Lite + L2-LLM) for entire batch
+    # STAGE 2: Verifier Step 4 (L1 + L2-Rules + Sigma-Lite + L2-LLM) with Prefix-Clustered Verification Queue
     stage_order.append("stage2_verifier")
     v_pipe = VerificationPipeline(
         es_client,
@@ -160,17 +176,30 @@ def _run_stage_wise_cf3_cf4(
         settings=cfg,
         cache=persistent_cache,
     )
-    for item in batch_items:
+    queued_tasks: list[tuple[tuple[str, ...], str, int, int]] = []
+    for item_idx, item in enumerate(batch_items):
+        for claim_idx, claim in enumerate(item["round1"]["claims"]):
+            ev_key = tuple(sorted({ev.log_id for ev in claim.evidence}))
+            queued_tasks.append((ev_key, claim.claim_id, item_idx, claim_idx))
+    queued_tasks.sort()
+
+    ver_results_grid: dict[tuple[int, int], dict[str, Any]] = {}
+    for _, _, item_idx, claim_idx in queued_tasks:
+        item = batch_items[item_idx]
+        claim = item["round1"]["claims"][claim_idx]
+        ver_results_grid[(item_idx, claim_idx)] = v_pipe.verify_claim(
+            claim,
+            item["seen_log_ids"],
+            alert_metadata=item["alert_metadata"],
+        )
+
+    for item_idx, item in enumerate(batch_items):
         repair_manager = RepairManager(extra_tool_rounds=cfg.max_repair_rounds)
         initial_results: list[tuple[Claim, dict[str, Any]]] = []
         rejected_claims: list[Claim] = []
         repair_messages: list[RepairMessage] = []
-        for claim in item["round1"]["claims"]:
-            ver = v_pipe.verify_claim(
-                claim,
-                item["seen_log_ids"],
-                alert_metadata=item["alert_metadata"],
-            )
+        for claim_idx, claim in enumerate(item["round1"]["claims"]):
+            ver = ver_results_grid[(item_idx, claim_idx)]
             initial_results.append((claim, ver))
             if ver["label"] in REPAIRABLE_LABELS:
                 msg = repair_manager.request_repair(
@@ -205,12 +234,31 @@ def _run_stage_wise_cf3_cf4(
             item["repair_turn"] = None
             item["revisions_by_id"] = {}
 
-    # STAGE 4: Re-verify repaired claims + Step 5 Merge + Step 6 Triage
+    # STAGE 4: Sub-pass 4a (Re-verify repaired claims on Verifier + Step 5 Merge) -> Sub-pass 4b (All Triage CF3+CF4 on Agent)
     stage_order.append("stage4_reverify_merge_triage")
-    for item in batch_items:
+
+    # 4a: Cluster & run all repair re-verifications on Gemma first, then deterministic Step 5 Merge
+    reverify_tasks: list[tuple[tuple[str, ...], str, int, str, Claim]] = []
+    for item_idx, item in enumerate(batch_items):
+        for claim, initial_ver in item["initial_results"]:
+            if initial_ver["label"] in REPAIRABLE_LABELS:
+                revised = item["revisions_by_id"].get(claim.claim_id)
+                if revised is not None:
+                    ev_key = tuple(sorted({ev.log_id for ev in revised.evidence}))
+                    reverify_tasks.append((ev_key, revised.claim_id, item_idx, claim.claim_id, revised))
+    reverify_tasks.sort(key=lambda t: (t[0], t[1], t[2], t[3]))
+
+    reverify_results: dict[tuple[int, str], dict[str, Any]] = {}
+    for _, _, item_idx, orig_cid, revised in reverify_tasks:
+        item = batch_items[item_idx]
+        reverify_results[(item_idx, orig_cid)] = v_pipe.verify_claim(
+            revised,
+            item["seen_log_ids"],
+            alert_metadata=item["alert_metadata"],
+        )
+
+    for item_idx, item in enumerate(batch_items):
         inc = item["inc"]
-        run_id = item["run_id"]
-        round1 = item["round1"]
         cf4_records: list[dict[str, Any]] = []
         cf4_final_claims: list[Claim] = []
 
@@ -245,11 +293,7 @@ def _run_stage_wise_cf3_cf4(
                 cf4_final_claims.append(attached)
                 continue
 
-            reverified = v_pipe.verify_claim(
-                revised,
-                item["seen_log_ids"],
-                alert_metadata=item["alert_metadata"],
-            )
+            reverified = reverify_results[(item_idx, claim.claim_id)]
             still_failed = reverified["label"] in REPAIRABLE_LABELS
             ver_final = {**reverified, "withdrawn": still_failed}
             attached = revised.model_copy(update={"verification": ver_final})
@@ -270,6 +314,26 @@ def _run_stage_wise_cf3_cf4(
 
         cf4_links = _apply_same_chain_verdicts_to_links(inc["candidate_links"], cf4_records)
         cf4_chains = build_attack_chains(inc["alerts"], cf4_links)
+        item["cf4_records"] = cf4_records
+        item["cf4_final_claims"] = cf4_final_claims
+        item["cf4_chains"] = cf4_chains
+
+    # 4b: Run all CF3 and CF4 Triage reports back-to-back (keeps TRIAGE_SYSTEM_PROMPT KV cache hot on Agent)
+    for item in batch_items:
+        inc = item["inc"]
+        run_id = item["run_id"]
+        round1 = item["round1"]
+        cf4_records = item["cf4_records"]
+        cf4_final_claims = item["cf4_final_claims"]
+        cf4_chains = item["cf4_chains"]
+
+        cf3_report = generate_triage_report(
+            item["cf3_chains"],
+            round1["claims"],
+            llm_client,
+            verify_enabled=False,
+            settings=cfg,
+        )
         cf4_report = generate_triage_report(
             cf4_chains,
             cf4_final_claims,
@@ -314,7 +378,7 @@ def _run_stage_wise_cf3_cf4(
                 "run_id": run_id,
                 "chains": item["cf3_chains"],
                 "claims": cf3_claim_dicts,
-                "report": item["cf3_report"],
+                "report": cf3_report,
                 "paired_log": paired_log,
             }
         )
@@ -563,6 +627,7 @@ def run_evaluation_harness(
 
     git_meta = get_git_metadata(PROJECT_ROOT)
     config_hash = compute_config_hash(cfg)
+    prompt_bundle_hash = compute_prompt_bundle_hash()
     num_ctx_by_role = {
         "agent": cfg.ollama_num_ctx_agent,
         "triage": cfg.ollama_num_ctx_triage,
@@ -573,6 +638,7 @@ def run_evaluation_harness(
         "git_commit": git_meta["git_commit"],
         "git_dirty": git_meta["git_dirty"],
         "config_hash": config_hash,
+        "prompt_bundle_hash": prompt_bundle_hash,
         "llm_profile": cfg.llm_profile,
         "ollama_use_gbnf_schema": cfg.ollama_use_gbnf_schema,
         "num_ctx_by_role": num_ctx_by_role,
@@ -597,6 +663,7 @@ def run_evaluation_harness(
         "git_commit": git_meta["git_commit"],
         "git_dirty": git_meta["git_dirty"],
         "config_hash": config_hash,
+        "prompt_bundle_hash": prompt_bundle_hash,
         "total_run_records": len(run_records),
         "total_blind_items": len(blind_items),
         "configs_executed": configs_executed,

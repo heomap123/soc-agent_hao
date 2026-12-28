@@ -7,11 +7,13 @@ import os
 from collections import Counter
 from typing import Any
 
+from agent.llm_client import inline_json_schema
 from collectors.es_client import get_nested_field
 from config.loader import Settings, load_settings
 from config.schemas import Claim
 from graph.enrich import lookup_asset
 from tools.helper_tools import lookup_attack
+from tools.sandbox import CORE_ECS_FIELDS, project_ecs_record
 from verify.cache import (
     VerifierCache,
     build_cache_key,
@@ -21,8 +23,74 @@ from verify.cache import (
 )
 
 LLM_VERIFIER_SUBTYPES: frozenset[str] = frozenset({"technique", "intent_severity"})
-VERIFIER_PROMPT_VERSION = "v1.0"
+VERIFIER_PROMPT_VERSION = "v1.1"
 VALID_LABELS: frozenset[str] = frozenset({"supported", "unsupported", "contradicted", "uncertain"})
+
+# Phase 11B T3.2: Static Forensic ECS Superset (23 CORE + forensic observables/negative indicators for all 23 MITRE techniques)
+_EXTRA_FORENSIC_ECS_FIELDS: tuple[str, ...] = (
+    "winlog.event_data.SourceImage",
+    "winlog.event_data.ScriptBlockText",
+    "powershell.file.script_block_text",
+    "process.executable",
+    "process.parent.executable",
+    "winlog.event_data.TicketEncryptionType",
+    "winlog.event_data.ServiceName",
+    "winlog.event_data.TicketOptions",
+    "winlog.event_data.LogonType",
+    "winlog.event_data.Status",
+    "winlog.event_data.SubStatus",
+    "winlog.event_data.FailureReason",
+    "event.outcome",
+    "event.dataset",
+    "winlog.channel",
+    "winlog.event_data.ShareName",
+    "winlog.event_data.RelativeTargetName",
+    "winlog.event_data.ImagePath",
+    "winlog.event_data.ServiceFileName",
+    "winlog.event_data.TaskName",
+    "winlog.event_data.TargetUserName",
+    "winlog.event_data.MemberName",
+    "group.name",
+    "registry.path",
+    "registry.value",
+    "registry.data.strings",
+    "winlog.event_data.TargetObject",
+    "winlog.event_data.Details",
+    "file.path",
+    "file.name",
+    "file.hash.sha256",
+    "winlog.event_data.TargetFilename",
+    "url.full",
+    "url.domain",
+    "dns.question.name",
+    "network.protocol",
+)
+VERIFIER_ECS_FIELDS: tuple[str, ...] = tuple(
+    dict.fromkeys((*CORE_ECS_FIELDS, *_EXTRA_FORENSIC_ECS_FIELDS))
+)
+_VERIFIER_ECS_FIELD_SET: frozenset[str] = frozenset(VERIFIER_ECS_FIELDS)
+
+
+def build_verifier_json_schema() -> dict[str, Any]:
+    """Build inlined GBNF-compatible JSON Schema for L2-LLM Verifier verdict output."""
+    schema: dict[str, Any] = {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {
+            "label": {
+                "type": "string",
+                "enum": ["supported", "unsupported", "contradicted", "uncertain"],
+            },
+            "confidence_level": {
+                "type": "string",
+                "enum": ["high", "medium", "low"],
+            },
+            "reason": {"type": "string"},
+            "actual_values": {"type": "object"},
+        },
+        "required": ["label", "confidence_level", "reason", "actual_values"],
+    }
+    return inline_json_schema(schema)
 
 VERIFIER_SYSTEM_PROMPT = (
     "You are an independent SOC Evidence Verifier. "
@@ -36,7 +104,7 @@ VERIFIER_SYSTEM_PROMPT = (
     "Respond strictly as JSON with keys: "
     '"label" ("supported" | "unsupported" | "contradicted" | "uncertain"), '
     '"confidence_level" ("high" | "medium" | "low"), '
-    '"reason" (string), and "actual_values" (object).'
+    '"reason" (concise string, <= 35 words), and "actual_values" (object).'
 )
 
 
@@ -64,19 +132,31 @@ def build_independent_verifier_messages(
     *,
     attack_info: dict[str, Any] | None = None,
 ) -> list[dict[str, str]]:
-    """Build verifier prompt with Shared Log Prefix Caching (sorted logs FIRST, claim LAST; NEVER agent reasoning)."""
+    """Build verifier prompt with Shared Log Prefix Caching (static forensic ECS projection FIRST, claim LAST)."""
     sorted_docs = sorted(
         evidence_docs,
         key=lambda doc: (str(doc.get("_id", "")), str(doc.get("_index", ""))),
     )
+    deduped_docs: list[dict[str, Any]] = []
+    seen_doc_keys: set[tuple[str, str]] = set()
+    for doc in sorted_docs:
+        doc_key = (str(doc.get("_id", "")), str(doc.get("_index", "")))
+        if doc_key in seen_doc_keys:
+            continue
+        seen_doc_keys.add(doc_key)
+        deduped_docs.append(doc)
+
     logs_block = json.dumps(
         [
             {
                 "index": doc.get("_index", ""),
                 "log_id": doc.get("_id", ""),
-                "source": doc.get("_source", {}),
+                "source": project_ecs_record(
+                    doc.get("_source", {}),
+                    fields=VERIFIER_ECS_FIELDS,
+                ),
             }
-            for doc in sorted_docs
+            for doc in deduped_docs
         ],
         ensure_ascii=False,
         sort_keys=True,
@@ -91,8 +171,40 @@ def build_independent_verifier_messages(
             "fields": claim.fields,
         },
     }
+
+    # Place any cited fields outside VERIFIER_ECS_FIELDS into CLAIM_TO_VERIFY (never mutating EVIDENCE_LOGS prefix)
+    cited_extra_keys: set[str] = {
+        str(k) for k in claim.fields.keys() if str(k) not in _VERIFIER_ECS_FIELD_SET
+    }
+    for ev in claim.evidence:
+        for k in ev.quotes.keys():
+            sk = str(k)
+            if sk not in _VERIFIER_ECS_FIELD_SET:
+                cited_extra_keys.add(sk)
+
+    if cited_extra_keys:
+        extra_cited_field_values: dict[str, dict[str, Any]] = {}
+        for doc in deduped_docs:
+            src = doc.get("_source", {})
+            doc_id = str(doc.get("_id", ""))
+            found_vals: dict[str, Any] = {}
+            for key in sorted(cited_extra_keys):
+                val = get_nested_field(src, key)
+                if val is not None:
+                    found_vals[key] = val
+            if found_vals:
+                extra_cited_field_values[doc_id] = found_vals
+        if extra_cited_field_values:
+            claim_payload["extra_cited_field_values"] = extra_cited_field_values
+
     if attack_info is not None:
-        claim_payload["mitre_attack_reference"] = attack_info
+        # Deduplicate required_observables / negative_indicators out of mitre_attack_reference
+        ref_copy = {
+            k: v
+            for k, v in attack_info.items()
+            if k not in {"required_observables", "negative_indicators"}
+        }
+        claim_payload["mitre_attack_reference"] = ref_copy
         req_obs = attack_info.get("required_observables")
         neg_ind = attack_info.get("negative_indicators")
         if req_obs or neg_ind:
@@ -197,11 +309,14 @@ def verify_claim_l2_llm(
         attack_info=attack_info,
     )
 
+    verifier_schema = build_verifier_json_schema() if use_gbnf else None
+
     # 2. Primary vote at temp=0.0
     raw_v1 = llm_client.chat(
         model=model,
         messages=messages,
         temperature=cfg.verifier_temp_primary,
+        json_schema=verifier_schema,
         think=False,
         role="verifier",
         cache_hit=False,
@@ -238,6 +353,7 @@ def verify_claim_l2_llm(
         model=model,
         messages=messages,
         temperature=cfg.verifier_temp_vote,
+        json_schema=verifier_schema,
         think=False,
         role="verifier",
         cache_hit=False,
@@ -277,6 +393,7 @@ def verify_claim_l2_llm(
         model=model,
         messages=messages,
         temperature=cfg.verifier_temp_vote,
+        json_schema=verifier_schema,
         think=False,
         role="verifier",
         cache_hit=False,

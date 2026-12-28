@@ -8,10 +8,29 @@ from typing import Any
 
 from pydantic import ValidationError
 
+from agent.llm_client import inline_json_schema
 from agent.prompts import TRIAGE_SYSTEM_PROMPT
 from config.loader import Settings, load_settings
 from config.schemas import ActionProposal, Claim
 from tools.sandbox import resolve_log_id_aliases
+
+
+def build_triage_json_schema() -> dict[str, Any]:
+    """Build inlined GBNF-compatible JSON Schema for Step 6 Triage report output."""
+    action_schema = inline_json_schema(ActionProposal.model_json_schema())
+    claim_schema = inline_json_schema(Claim.model_json_schema())
+    schema: dict[str, Any] = {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {
+            "priority": {"type": "string", "enum": ["critical", "high", "medium", "low"]},
+            "summary": {"type": "string"},
+            "recommended_actions": {"type": "array", "items": action_schema},
+            "extra_claims": {"type": "array", "items": claim_schema},
+        },
+        "required": ["priority", "summary", "recommended_actions"],
+    }
+    return inline_json_schema(schema)
 
 # 3-tier response policy (Tier 2 & Tier 3 always require analyst approval + rollback plan)
 ACTION_TYPE_TO_TIER: dict[str, int] = {
@@ -92,6 +111,58 @@ def _sanitize_and_enforce_actions(
     return enforced
 
 
+def _compact_chains_for_triage(chains: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Build compact chains view for Step 6 LLM prompt without mutating original chain objects."""
+    compact: list[dict[str, Any]] = []
+    for ch in chains:
+        if not isinstance(ch, dict):
+            continue
+        mitre_names: dict[str, str] = {}
+        for m in ch.get("mitre_mappings") or []:
+            if isinstance(m, dict) and m.get("technique_id"):
+                mitre_names[str(m["technique_id"])] = str(m.get("name") or "")
+        entry: dict[str, Any] = {
+            "chain_id": ch.get("chain_id"),
+            "alert_ids": list(ch.get("alert_ids") or []),
+            "start_utc": ch.get("start_utc"),
+            "end_utc": ch.get("end_utc"),
+            "hosts": list(ch.get("hosts") or []),
+            "users": list(ch.get("users") or []),
+            "mitre_techniques": list(ch.get("mitre_techniques") or []),
+        }
+        if mitre_names:
+            entry["mitre_names"] = mitre_names
+        compact.append(entry)
+    return compact
+
+
+def _compact_claims_for_triage(
+    claims: list[Claim],
+    *,
+    verify_enabled: bool,
+) -> list[dict[str, Any]]:
+    """Build compact claim list for Step 6 LLM prompt, retaining verdict & confidence_level in CF4."""
+    compact: list[dict[str, Any]] = []
+    for c in claims:
+        item: dict[str, Any] = {
+            "claim_id": c.claim_id,
+            "type": c.type,
+            "subtype": c.subtype,
+            "text": c.text,
+            "fields": dict(c.fields),
+        }
+        if verify_enabled:
+            ver = c.verification or {}
+            method = str(ver.get("method") or "")
+            conf = ver.get("confidence_level")
+            if conf is None and method in {"l2_rules", "l2_sigma_lite"}:
+                conf = "deterministic"
+            item["verdict"] = ver.get("label")
+            item["confidence_level"] = conf
+        compact.append(item)
+    return compact
+
+
 def generate_triage_report(
     chains: list[dict[str, Any]],
     claims: list[Claim],
@@ -143,19 +214,30 @@ def generate_triage_report(
         # CF3 (unverified branch): pass all round-1 claims directly without verification filtering
         supported_claims = list(claims)
 
-    triage_input = {
-        "chains": chains,
-        "confirmed_claims": [c.model_dump(mode="json") for c in supported_claims],
+    uncertain_claim_ids = [
+        str(f["claim_id"]) for f in unverified_flags if f.get("label") == "uncertain"
+    ]
+    triage_input: dict[str, Any] = {
+        "chains": _compact_chains_for_triage(chains),
+        "confirmed_claims": _compact_claims_for_triage(
+            supported_claims,
+            verify_enabled=verify_enabled,
+        ),
     }
+    if uncertain_claim_ids:
+        triage_input["uncertain_claim_ids"] = uncertain_claim_ids
+
     messages = [
         {"role": "system", "content": TRIAGE_SYSTEM_PROMPT},
         {"role": "user", "content": json.dumps(triage_input, ensure_ascii=False, sort_keys=True)},
     ]
 
+    triage_schema = build_triage_json_schema() if cfg.ollama_use_gbnf_schema else None
     raw_response = llm_client.chat(
         model=resolved_model,
         messages=messages,
         temperature=resolved_temp,
+        json_schema=triage_schema,
         think=False,
         role="triage",
     )

@@ -32,12 +32,12 @@ class Settings(BaseModel):
     shared_hosts: list[str]
     protected_accounts: list[str]
     llm_profile: str = "local"
-    llm_timeout_sec: float = Field(default=240.0, gt=0)
+    llm_timeout_sec: float = Field(default=600.0, gt=0)
     ollama_num_ctx: int = Field(default=16384, gt=0)
     ollama_num_ctx_agent: int = Field(default=16384, gt=0)
     ollama_num_ctx_triage: int = Field(default=16384, gt=0)
-    ollama_num_ctx_verifier: int = Field(default=4096, gt=0)
-    ollama_verifier_ctx_escalate_tokens: int = Field(default=3200, gt=0)
+    ollama_num_ctx_verifier: int = Field(default=8192, gt=0)
+    ollama_verifier_ctx_escalate_tokens: int = Field(default=7000, gt=0)
     ollama_use_gbnf_schema: bool = True
     ollama_num_predict_verifier: int = Field(default=256, gt=0)
     ollama_num_predict_agent: int = Field(default=1536, gt=0)

@@ -194,7 +194,10 @@ def get_logon_sessions(
     logon_id: str | None = None,
     limit: int = 50,
 ) -> list[dict[str, Any]]:
-    """Core Tool 3: Query authentication/logon session records by user, host, or logon_id."""
+    """Core Tool 3: Query authentication/logon session records by user, host, or logon_id.
+
+    Does NOT accept start_utc or end_utc parameters (extra parameters are forbidden by ToolSandbox).
+    """
     filters: list[dict[str, Any]] = [{"term": {"event.category": "authentication"}}]
     if user:
         norm_user = normalize_user_name(user)
