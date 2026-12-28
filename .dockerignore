@@ -1,0 +1,16 @@
+.git
+.github
+.venv
+.pytest_cache
+__pycache__
+*.pyc
+*.pyo
+.env
+*.pem
+*.crt
+*.key
+*.db
+*.db-wal
+*.db-shm
+logs/
+docs/

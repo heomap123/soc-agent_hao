@@ -5,26 +5,75 @@ from __future__ import annotations
 import os
 import re
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
 from collectors.alert_reader import normalize_user_name
 from config.loader import load_dotenv
-from orch.soar.soar_block import SOARPolicyError
+from orch.soar.soar_block import SOARPolicyError, load_soar_policy
 
-PROTECTED_ACCOUNTS: frozenset[str] = frozenset(
-    {
-        "administrator",
-        "adm.it",
-        "krbtgt",
-        "guest",
-        "svc_soar",
-        "svc_sql",
-        "svc_backup",
-    }
+_DEFAULT_PROTECTED_ACCOUNTS: tuple[str, ...] = (
+    "administrator",
+    "adm.it",
+    "krbtgt",
+    "guest",
+    "svc_soar",
+    "svc_sql",
+    "svc_backup",
 )
+_DEFAULT_ALLOWED_USER_OU = "OU=Users,OU=Lab,DC=soclab,DC=internal"
 
-ALLOWED_USER_OU = "OU=Users,OU=Lab,DC=soclab,DC=internal"
+PROTECTED_ACCOUNTS: frozenset[str] = frozenset(_DEFAULT_PROTECTED_ACCOUNTS)
+ALLOWED_USER_OU: str = _DEFAULT_ALLOWED_USER_OU
+_LOADED_USER_POLICY_KEY: str | None = None
 _SAFE_SAM_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+
+
+def reload_soar_user_policy(path: str | Path | None = None) -> dict[str, Any]:
+    """Reload AD user containment policy from YAML (or SOC_SOAR_POLICY_FILE)."""
+    global PROTECTED_ACCOUNTS, ALLOWED_USER_OU, _LOADED_USER_POLICY_KEY
+    loaded = load_soar_policy(path)
+    raw = loaded.get("raw") or {}
+
+    raw_accounts = raw.get("protected_accounts")
+    if isinstance(raw_accounts, list):
+        PROTECTED_ACCOUNTS = frozenset(
+            normalize_user_name(str(a)) for a in raw_accounts if str(a).strip()
+        )
+    else:
+        PROTECTED_ACCOUNTS = frozenset(_DEFAULT_PROTECTED_ACCOUNTS)
+
+    raw_ou = raw.get("allowed_user_ou")
+    if isinstance(raw_ou, str) and raw_ou.strip():
+        ALLOWED_USER_OU = raw_ou.strip()
+    else:
+        ALLOWED_USER_OU = _DEFAULT_ALLOWED_USER_OU
+
+    _LOADED_USER_POLICY_KEY = str(Path(path)) if path is not None else os.getenv("SOC_SOAR_POLICY_FILE", "").strip()
+    return {
+        "path": loaded["path"],
+        "protected_accounts": PROTECTED_ACCOUNTS,
+        "allowed_user_ou": ALLOWED_USER_OU,
+    }
+
+
+def _ensure_user_policy_synced() -> None:
+    current_env = os.getenv("SOC_SOAR_POLICY_FILE", "").strip()
+    if _LOADED_USER_POLICY_KEY is None or current_env != _LOADED_USER_POLICY_KEY:
+        reload_soar_user_policy()
+
+
+def get_protected_accounts() -> frozenset[str]:
+    _ensure_user_policy_synced()
+    return PROTECTED_ACCOUNTS
+
+
+def get_allowed_user_ou() -> str:
+    _ensure_user_policy_synced()
+    return ALLOWED_USER_OU
+
+
+reload_soar_user_policy()
 
 
 def _is_mock_mode(mock_mode: bool | None) -> bool:
@@ -35,7 +84,8 @@ def _is_mock_mode(mock_mode: bool | None) -> bool:
 
 
 def validate_disable_user_target(username: str, *, user_dn: str | None = None) -> str:
-    """Hard-block protected AD accounts and any user outside OU=Users,OU=Lab,DC=soclab,DC=internal."""
+    """Hard-block protected AD accounts and any user outside the configured allowed OU."""
+    _ensure_user_policy_synced()
     norm = normalize_user_name(username)
     if not norm or not _SAFE_SAM_RE.fullmatch(norm):
         raise SOARPolicyError(f"Invalid AD username for disable_user: {username!r}")

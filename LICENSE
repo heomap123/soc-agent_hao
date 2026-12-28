@@ -1,0 +1,32 @@
+MIT License
+
+Copyright (c) 2026 SOC-Agent Contributors (IAP491)
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+------------------------------------------------------------------------------
+Defensive Security Research & Isolated Lab Notice
+------------------------------------------------------------------------------
+This software — including its SIEM collectors, multi-layer verification engine,
+and 3-tier SOAR containment modules (network blocking, host isolation, Active
+Directory account disablement, and rollback) — is provided strictly for
+defensive security research, educational SOC evaluation, and authorized or
+isolated laboratory environments. Operators must review and customize
+`config/assets.yaml` and `config/soar_policy.yaml` before enabling live SOAR
+execution (`SOAR_MOCK_MODE=false`) on any production or enterprise network.

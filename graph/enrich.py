@@ -2,13 +2,21 @@
 
 from __future__ import annotations
 
+import os
+from pathlib import Path
 from typing import Any
 
+import yaml
+
 from collectors.alert_reader import normalize_host_name, normalize_user_name
-from config.loader import Settings, load_settings
+from config.loader import PROJECT_ROOT, Settings, load_settings
 from config.schemas import NormalizedAlert
 
-ASSET_CATALOG: dict[str, dict[str, Any]] = {
+DEFAULT_ASSETS_PATH = PROJECT_ROOT / "config" / "assets.yaml"
+
+_DEFAULT_DOMAIN_SUFFIXES: list[str] = ["soclab.internal", "lab.local"]
+
+_DEFAULT_ASSET_CATALOG: dict[str, dict[str, Any]] = {
     "dc01": {
         "host": "dc01",
         "fqdn": "dc01.lab.local",
@@ -65,9 +73,7 @@ ASSET_CATALOG: dict[str, dict[str, Any]] = {
     },
 }
 
-IP_TO_HOST: dict[str, str] = {info["ip"]: host for host, info in ASSET_CATALOG.items()}
-
-OFFLINE_THREAT_INTEL: dict[str, dict[str, Any]] = {
+_DEFAULT_OFFLINE_THREAT_INTEL: dict[str, dict[str, Any]] = {
     "10.10.40.10": {
         "ioc": "10.10.40.10",
         "ioc_type": "ip",
@@ -94,6 +100,116 @@ OFFLINE_THREAT_INTEL: dict[str, dict[str, Any]] = {
     },
 }
 
+DOMAIN_SUFFIXES: list[str] = list(_DEFAULT_DOMAIN_SUFFIXES)
+ASSET_CATALOG: dict[str, dict[str, Any]] = {}
+IP_TO_HOST: dict[str, str] = {}
+OFFLINE_THREAT_INTEL: dict[str, dict[str, Any]] = {}
+_LOADED_ASSETS_KEY: str | None = None
+
+
+def _resolve_assets_path(path: str | Path | None = None) -> Path:
+    if path is not None:
+        return Path(path)
+    env_path = os.getenv("SOC_ASSETS_FILE", "").strip()
+    if env_path:
+        return Path(env_path)
+    return DEFAULT_ASSETS_PATH
+
+
+def load_assets_config(path: str | Path | None = None) -> dict[str, Any]:
+    """Load assets, domain suffixes, and offline threat intel from YAML (with safe defaults)."""
+    target = _resolve_assets_path(path)
+    raw: dict[str, Any] = {}
+    if target.is_file():
+        loaded = yaml.safe_load(target.read_text(encoding="utf-8"))
+        if isinstance(loaded, dict):
+            raw = loaded
+
+    raw_suffixes = raw.get("domain_suffixes")
+    if isinstance(raw_suffixes, list):
+        suffixes = [str(s).strip().lstrip(".") for s in raw_suffixes if str(s).strip()]
+    else:
+        suffixes = list(_DEFAULT_DOMAIN_SUFFIXES)
+
+    raw_assets = raw.get("assets")
+    if isinstance(raw_assets, dict):
+        assets: dict[str, dict[str, Any]] = {}
+        for k, v in raw_assets.items():
+            if not isinstance(v, dict):
+                continue
+            key = normalize_host_name(str(k))
+            entry = dict(v)
+            entry.setdefault("host", key)
+            entry.setdefault("fqdn", key)
+            entry.setdefault("host_role", "unknown")
+            entry.setdefault("criticality", "low")
+            entry.setdefault("ip", None)
+            entry.setdefault("os", "unknown")
+            entry.setdefault("is_shared_host", False)
+            assets[key] = entry
+    else:
+        assets = {k: dict(v) for k, v in _DEFAULT_ASSET_CATALOG.items()}
+
+    raw_ti = raw.get("threat_intel")
+    if isinstance(raw_ti, dict):
+        ti_map: dict[str, dict[str, Any]] = {}
+        for k, v in raw_ti.items():
+            if not isinstance(v, dict):
+                continue
+            key = str(k).strip().lower()
+            entry = dict(v)
+            entry.setdefault("ioc", key)
+            entry.setdefault("ioc_type", "unknown")
+            entry.setdefault("verdict", "unknown")
+            entry.setdefault("confidence", "low")
+            entry.setdefault("tags", [])
+            entry.setdefault("source", "offline_ti_feed")
+            ti_map[key] = entry
+    else:
+        ti_map = {k: dict(v) for k, v in _DEFAULT_OFFLINE_THREAT_INTEL.items()}
+
+    return {
+        "path": str(target),
+        "domain_suffixes": suffixes,
+        "assets": assets,
+        "threat_intel": ti_map,
+    }
+
+
+def reload_asset_catalog(path: str | Path | None = None) -> dict[str, Any]:
+    """Reload ASSET_CATALOG, IP_TO_HOST, OFFLINE_THREAT_INTEL, and DOMAIN_SUFFIXES in-place."""
+    global _LOADED_ASSETS_KEY
+    cfg = load_assets_config(path)
+    DOMAIN_SUFFIXES[:] = list(cfg["domain_suffixes"])
+    ASSET_CATALOG.clear()
+    ASSET_CATALOG.update(cfg["assets"])
+    IP_TO_HOST.clear()
+    for host, info in ASSET_CATALOG.items():
+        ip_val = info.get("ip")
+        if ip_val:
+            IP_TO_HOST[str(ip_val).strip().lower()] = host
+    OFFLINE_THREAT_INTEL.clear()
+    OFFLINE_THREAT_INTEL.update(cfg["threat_intel"])
+    _LOADED_ASSETS_KEY = str(Path(path)) if path is not None else os.getenv("SOC_ASSETS_FILE", "").strip()
+    return cfg
+
+
+def _ensure_assets_synced() -> None:
+    current_env = os.getenv("SOC_ASSETS_FILE", "").strip()
+    if _LOADED_ASSETS_KEY is None or (current_env != _LOADED_ASSETS_KEY and _LOADED_ASSETS_KEY == ""):
+        reload_asset_catalog()
+    elif current_env != _LOADED_ASSETS_KEY:
+        reload_asset_catalog()
+
+
+def get_domain_suffixes() -> list[str]:
+    """Return configured domain suffixes (auto-reloads when SOC_ASSETS_FILE changes)."""
+    _ensure_assets_synced()
+    return list(DOMAIN_SUFFIXES)
+
+
+reload_asset_catalog()
+
 COMMON_ENTITIES: frozenset[str] = frozenset(
     {
         "system",
@@ -108,6 +224,7 @@ COMMON_ENTITIES: frozenset[str] = frozenset(
 
 def lookup_asset(name: str) -> dict[str, Any]:
     """Lookup host asset metadata offline (accepts FQDN, short hostname, or IP)."""
+    _ensure_assets_synced()
     raw = name.strip().lower()
     if raw in IP_TO_HOST:
         raw = IP_TO_HOST[raw]
@@ -127,6 +244,7 @@ def lookup_asset(name: str) -> dict[str, Any]:
 
 def lookup_threat_intel(ioc: str) -> dict[str, Any]:
     """Lookup an IOC (IP, SHA-256 hash, domain) in the offline Threat Intel table."""
+    _ensure_assets_synced()
     key = ioc.strip().lower()
     if key in OFFLINE_THREAT_INTEL:
         return dict(OFFLINE_THREAT_INTEL[key])

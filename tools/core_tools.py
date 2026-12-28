@@ -11,7 +11,7 @@ from collectors.alert_reader import (
     normalize_user_name,
 )
 from collectors.es_client import get_nested_field
-from graph.enrich import lookup_asset, lookup_threat_intel
+from graph.enrich import get_domain_suffixes, lookup_asset, lookup_threat_intel
 
 
 def _format_hit(hit: dict[str, Any]) -> dict[str, Any]:
@@ -25,12 +25,13 @@ def _format_hit(hit: dict[str, Any]) -> dict[str, Any]:
 def _host_variants(host: str) -> list[str]:
     norm = normalize_host_name(host)
     variants = [host.strip()]
-    for candidate in (
-        norm,
-        norm.upper(),
-        f"{norm}.soclab.internal" if norm else "",
-        f"{norm}.lab.local" if norm else "",
-    ):
+    candidates = [norm, norm.upper()] if norm else []
+    if norm:
+        for suffix in get_domain_suffixes():
+            clean_suffix = suffix.strip().lstrip(".")
+            if clean_suffix:
+                candidates.append(f"{norm}.{clean_suffix}")
+    for candidate in candidates:
         if candidate and candidate not in variants:
             variants.append(candidate)
     asset = lookup_asset(norm)

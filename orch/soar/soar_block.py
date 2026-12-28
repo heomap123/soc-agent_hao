@@ -7,22 +7,90 @@ import os
 import re
 import subprocess
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
-from config.loader import load_dotenv
+import yaml
+
+from config.loader import PROJECT_ROOT, load_dotenv
 from graph.enrich import lookup_asset
 
-PROTECTED_INFRA_IPS: frozenset[str] = frozenset(
-    {
-        "10.10.10.10",  # DC01
-        "10.10.30.1",   # Windows Host B / Management
-        "10.10.30.2",   # Infra reserved
-        "10.10.30.10",  # LAKE01 (Elastic Stack)
-        "10.10.30.20",  # ORCH01 (Command Center / SOAR)
-    }
-)
+DEFAULT_SOAR_POLICY_PATH = PROJECT_ROOT / "config" / "soar_policy.yaml"
 
-_GATEWAY_254_RE = re.compile(r"^10\.10\.\d{1,3}\.254$")
+_DEFAULT_PROTECTED_INFRA_IPS: tuple[str, ...] = (
+    "10.10.10.10",  # DC01
+    "10.10.30.1",   # Management / Firewall Host
+    "10.10.30.2",   # Infra reserved
+    "10.10.30.10",  # LAKE01 (Elastic Stack)
+    "10.10.30.20",  # ORCH01 (Command Center / SOAR)
+)
+_DEFAULT_GATEWAY_REGEXES: tuple[str, ...] = (r"^10\.10\.\d{1,3}\.254$",)
+
+PROTECTED_INFRA_IPS: frozenset[str] = frozenset(_DEFAULT_PROTECTED_INFRA_IPS)
+_PROTECTED_GATEWAY_RES: list[re.Pattern[str]] = [re.compile(p) for p in _DEFAULT_GATEWAY_REGEXES]
+_LOADED_SOAR_POLICY_KEY: str | None = None
+
+
+def _resolve_soar_policy_path(path: str | Path | None = None) -> Path:
+    if path is not None:
+        return Path(path)
+    env_path = os.getenv("SOC_SOAR_POLICY_FILE", "").strip()
+    if env_path:
+        return Path(env_path)
+    return DEFAULT_SOAR_POLICY_PATH
+
+
+def load_soar_policy(path: str | Path | None = None) -> dict[str, Any]:
+    """Load SOAR policy YAML (protected IPs, gateway regexes, protected accounts, allowed OU)."""
+    target = _resolve_soar_policy_path(path)
+    raw: dict[str, Any] = {}
+    if target.is_file():
+        loaded = yaml.safe_load(target.read_text(encoding="utf-8"))
+        if isinstance(loaded, dict):
+            raw = loaded
+
+    raw_ips = raw.get("protected_infra_ips")
+    if isinstance(raw_ips, list):
+        infra_ips = frozenset(str(ip).strip() for ip in raw_ips if str(ip).strip())
+    else:
+        infra_ips = frozenset(_DEFAULT_PROTECTED_INFRA_IPS)
+
+    raw_regexes = raw.get("protected_gateway_regexes")
+    if isinstance(raw_regexes, list):
+        gw_patterns = [str(p).strip() for p in raw_regexes if str(p).strip()]
+    else:
+        gw_patterns = list(_DEFAULT_GATEWAY_REGEXES)
+
+    return {
+        "path": str(target),
+        "protected_infra_ips": infra_ips,
+        "protected_gateway_regexes": gw_patterns,
+        "raw": raw,
+    }
+
+
+def reload_soar_block_policy(path: str | Path | None = None) -> dict[str, Any]:
+    """Reload network containment policy in-place from YAML (or SOC_SOAR_POLICY_FILE)."""
+    global PROTECTED_INFRA_IPS, _LOADED_SOAR_POLICY_KEY
+    cfg = load_soar_policy(path)
+    PROTECTED_INFRA_IPS = cfg["protected_infra_ips"]
+    _PROTECTED_GATEWAY_RES[:] = [re.compile(p) for p in cfg["protected_gateway_regexes"]]
+    _LOADED_SOAR_POLICY_KEY = str(Path(path)) if path is not None else os.getenv("SOC_SOAR_POLICY_FILE", "").strip()
+    return cfg
+
+
+def _ensure_block_policy_synced() -> None:
+    current_env = os.getenv("SOC_SOAR_POLICY_FILE", "").strip()
+    if _LOADED_SOAR_POLICY_KEY is None or current_env != _LOADED_SOAR_POLICY_KEY:
+        reload_soar_block_policy()
+
+
+def get_protected_infra_ips() -> frozenset[str]:
+    _ensure_block_policy_synced()
+    return PROTECTED_INFRA_IPS
+
+
+reload_soar_block_policy()
 
 
 class SOARPolicyError(ValueError):
@@ -38,6 +106,7 @@ def _is_mock_mode(mock_mode: bool | None) -> bool:
 
 def validate_block_ip_target(target_ip: str) -> str:
     """Validate IPv4 address and hard-block all protected infrastructure & gateway IPs."""
+    _ensure_block_policy_synced()
     cleaned = target_ip.strip()
     try:
         ip_obj = ipaddress.ip_address(cleaned)
@@ -45,7 +114,7 @@ def validate_block_ip_target(target_ip: str) -> str:
         raise SOARPolicyError(f"Invalid IP address for SOAR block: {target_ip!r}") from exc
 
     ip_str = str(ip_obj)
-    if ip_str in PROTECTED_INFRA_IPS or _GATEWAY_254_RE.fullmatch(ip_str):
+    if ip_str in PROTECTED_INFRA_IPS or any(rx.fullmatch(ip_str) for rx in _PROTECTED_GATEWAY_RES):
         raise SOARPolicyError(
             f"Blocked by SOAR safety policy: '{ip_str}' is a protected infrastructure/gateway IP."
         )

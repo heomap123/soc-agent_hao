@@ -1,0 +1,34 @@
+services:
+  # Default 1-command offline demo: `docker compose up` -> http://localhost:8000
+  # Runs built-in S2 (Lateral Movement), S7 (Prompt Injection), and R8 (Brute Force) tickets
+  # with zero API keys, zero Elasticsearch instance, and mock SOAR enabled.
+  soc-agent-demo:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: soc-agent:local
+    ports:
+      - "8000:8000"
+    environment:
+      LLM_MOCK_MODE: "true"
+      ES_MOCK_MODE: "true"
+      SOAR_MOCK_MODE: "true"
+    restart: unless-stopped
+
+  # Live Mode example (uncomment after creating .env and customizing config/assets.yaml & config/soar_policy.yaml):
+  # soc-agent-live:
+  #   build:
+  #     context: .
+  #     dockerfile: Dockerfile
+  #   image: soc-agent:local
+  #   command: ["soc-agent", "ui", "--host", "0.0.0.0", "--port", "8000", "--mode", "live"]
+  #   env_file:
+  #     - .env
+  #   volumes:
+  #     - ./config:/app/config:ro
+  #     - ./logs:/app/logs
+  #   ports:
+  #     - "8000:8000"
+  #   extra_hosts:
+  #     - "host.docker.internal:host-gateway"
+  #   restart: unless-stopped

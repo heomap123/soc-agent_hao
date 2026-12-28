@@ -1,0 +1,92 @@
+# Offline Asset Catalog, Domain Suffixes & Threat Intelligence for soc-agent
+# Override path at runtime with environment variable: SOC_ASSETS_FILE=/path/to/your_assets.yaml
+
+domain_suffixes:
+  - soclab.internal
+  - lab.local
+
+assets:
+  dc01:
+    host: dc01
+    fqdn: dc01.lab.local
+    host_role: domain_controller
+    criticality: critical
+    ip: 10.10.10.10
+    os: Windows Server 2022
+    is_shared_host: true
+
+  srv01:
+    host: srv01
+    fqdn: srv01.lab.local
+    host_role: member_server
+    criticality: high
+    ip: 10.10.10.20
+    os: Windows Server 2022
+    is_shared_host: true
+
+  ws01:
+    host: ws01
+    fqdn: ws01.lab.local
+    host_role: workstation
+    criticality: medium
+    ip: 10.10.20.11
+    os: Windows 11
+    is_shared_host: false
+
+  ws02:
+    host: ws02
+    fqdn: ws02.lab.local
+    host_role: workstation
+    criticality: medium
+    ip: 10.10.20.12
+    os: Windows 11
+    is_shared_host: false
+
+  net01:
+    host: net01
+    fqdn: net01.lab.local
+    host_role: router_firewall
+    criticality: high
+    ip: 10.10.30.1
+    os: Linux
+    is_shared_host: true
+
+  atk01:
+    host: atk01
+    fqdn: atk01.lab.local
+    host_role: external_host
+    criticality: low
+    ip: 10.10.40.10
+    os: Kali Linux
+    is_shared_host: false
+
+threat_intel:
+  "10.10.40.10":
+    ioc: 10.10.40.10
+    ioc_type: ip
+    verdict: malicious
+    confidence: high
+    tags:
+      - brute_force
+      - external_attacker
+      - lab_redteam
+    source: offline_ti_feed
+
+  "deadbeef0000111122223333444455556666777788889999aaaabbbbccccdddd":
+    ioc: deadbeef0000111122223333444455556666777788889999aaaabbbbccccdddd
+    ioc_type: sha256
+    verdict: malicious
+    confidence: high
+    tags:
+      - payload
+      - stage2_dropper
+    source: offline_ti_feed
+
+  "evil-c2.example":
+    ioc: evil-c2.example
+    ioc_type: domain
+    verdict: malicious
+    confidence: high
+    tags:
+      - c2
+    source: offline_ti_feed
