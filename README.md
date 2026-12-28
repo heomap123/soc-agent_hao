@@ -43,6 +43,14 @@ Open `http://127.0.0.1:8000` (auto-opens by default). The demo pre-loads 3 offli
 2. **`DEMO-S7-INJECTION`** — Demonstrates an active prompt-injection + XSS payload (`</untrusted_log_data>`, tab-injected fake row `L99`, `<script>`) neutralized by XML-Nonce, TSV sanitization, and XSS-safe offline SVG rendering while preserving valid evidence via `sanitized_projection`.
 3. **`DEMO-R8-BRUTEFORCE`** — Demonstrates 45 Event ID `4625` logs folded into a compact table with 5 preserved sample IDs and `0`-token **Sigma-Lite** confirmation of MITRE `T1110`.
 
+### Or Run in 1 Click on Windows (`.bat` Launchers)
+
+| Script | Purpose |
+| :--- | :--- |
+| `setup.bat` | Checks Python 3.11+, creates `.venv`, installs missing packages + `soc-agent` CLI, initializes `.env` (never overwrites existing), runs `doctor --mock` and offline `pytest` |
+| `run_demo.bat` | Auto-runs `setup.bat` if needed, loads built-in `S2` / `S7` / `R8` tickets, and launches the offline Command Center UI at `http://127.0.0.1:8000` |
+| `run_live.bat` | Runs pre-flight `.env` & local LLM port checks (`11434`/`11435`/`11436`) and launches Live UI, `CF1–CF4` Eval Harness, Blind Labeling UI, or live ES/SOAR Doctor probes |
+
 ### Or Run in 1 Command with Docker
 
 ```bash
