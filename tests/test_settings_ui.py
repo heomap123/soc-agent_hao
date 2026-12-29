@@ -43,6 +43,9 @@ def test_settings_page_renders_offline_with_all_5_tabs_and_dashboard_link(tmp_pa
     assert "5. System &amp; Invariants (Read-Only)" in html
     assert "cdn.jsdelivr.net" not in html
     assert "prompt(" not in html
+    # Guard against Python string unescaping breaking JS string/regex literals
+    assert ".join('\\n')" in html
+    assert ".split(/\\r?\\n/)" in html
 
 
 def test_secret_masking_one_way_preservation_and_env_injection_blocked(tmp_path: Path) -> None:

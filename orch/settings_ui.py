@@ -21,7 +21,7 @@ def _safe_json_for_script(obj: Any) -> str:
 
 
 _SETTINGS_TEMPLATE = _JINJA_ENV.from_string(
-    """<!DOCTYPE html>
+    r"""<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8"/>
