@@ -1,0 +1,48 @@
+# Extensible Custom Endpoints & Port Registry for soc-agent
+# Override path at runtime with environment variable: SOC_INTEGRATIONS_FILE=/path/to/integrations.yaml
+
+integrations:
+  - name: ollama_local
+    type: llm_ollama
+    host: 127.0.0.1
+    port: 11434
+    protocol: http
+    health_path: /api/tags
+    enabled: true
+    notes: Single-port Ollama fallback endpoint (local profile)
+
+  - name: llama_server_qwen
+    type: llm_openai_compat
+    host: 127.0.0.1
+    port: 11435
+    protocol: http
+    health_path: /health
+    enabled: true
+    notes: Asymmetric Option B Agent + Triage server (CPU)
+
+  - name: llama_server_gemma
+    type: llm_openai_compat
+    host: 127.0.0.1
+    port: 11436
+    protocol: http
+    health_path: /health
+    enabled: true
+    notes: Asymmetric Option B Verifier server (Vulkan iGPU)
+
+  - name: elasticsearch_siem
+    type: siem_elasticsearch
+    host: 10.10.30.10
+    port: 9200
+    protocol: https
+    health_path: /
+    enabled: false
+    notes: Primary SIEM alert and Winlogbeat/Sysmon log store
+
+  - name: ad_winrm_https
+    type: soar_winrm
+    host: 10.10.10.10
+    port: 5986
+    protocol: tcp
+    health_path: ""
+    enabled: false
+    notes: Active Directory WinRM HTTPS port for Tier 3 disable_user

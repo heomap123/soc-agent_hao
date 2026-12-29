@@ -10,6 +10,7 @@ Features (100% offline capable, zero external CDN dependencies):
 
 from __future__ import annotations
 
+import hmac
 import html
 import json
 import os
@@ -18,16 +19,45 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse
 from jinja2 import Environment, select_autoescape
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 
 from config.loader import PROJECT_ROOT
 from graph.enrich import lookup_asset
 from orch.demo_pack import build_demo_tickets
+from orch.settings_manager import (
+    AssetsUpdateRequest,
+    ConnectorsUpdateRequest,
+    IntegrationsUpdateRequest,
+    PolicyTestIpRequest,
+    PortProbeRequest,
+    SettingsManager,
+    SoarPolicyUpdateRequest,
+    YamlBundleImportRequest,
+    probe_endpoint,
+)
+from orch.settings_ui import render_settings_html
 from orch.soar.soar_block import SOARPolicyError
 from orch.soar_mock import execute_soar_action, rollback_soar_action
+
+_LOCAL_CLIENT_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "::1", "localhost", "testclient"})
+
+
+def _require_settings_write_access(request: Request) -> None:
+    """Restrict Settings writes & network probes to localhost or valid X-Settings-Token."""
+    client_host = (request.client.host if request.client else "").strip().lower()
+    if client_host in _LOCAL_CLIENT_HOSTS:
+        return
+    expected_token = os.getenv("SOC_SETTINGS_TOKEN", "").strip()
+    provided_token = (request.headers.get("X-Settings-Token") or "").strip()
+    if expected_token and provided_token and hmac.compare_digest(provided_token, expected_token):
+        return
+    raise HTTPException(
+        status_code=403,
+        detail="Settings write/probe is restricted to localhost (127.0.0.1 / ::1) or a valid X-Settings-Token header.",
+    )
 
 DEFAULT_TICKETS_DB = PROJECT_ROOT / "logs" / "tickets.db"
 
@@ -133,6 +163,7 @@ _DASHBOARD_HTML = _JINJA_ENV.from_string(
       <button type="button" class="btn-switch" onclick="swapAnalyst()">Switch</button>
     </div>
     <button type="button" class="btn-demo" onclick="loadDemoPack()">Load Demo Pack (S2 / S7 / R8)</button>
+    <a href="/settings" style="padding:6px 12px; border-radius:6px; background:#1e293b; border:1px solid #334155; color:#e2e8f0; text-decoration:none; font-size:12px; font-weight:600;">&#9881; Settings</a>
   </div>
 </header>
 
@@ -774,13 +805,23 @@ def create_orch_app(
     mode: str = "live",
     replay_trace_path: str | Path | None = None,
     soar_mock_mode: bool | None = None,
+    allow_settings_write: bool | None = None,
+    settings_sandbox_dir: str | Path | None = None,
+    settings_live_dir: str | Path | None = None,
 ) -> FastAPI:
     """Create the lightweight Analyst Command Center FastAPI app (Live, Replay & Demo modes)."""
     store = TicketStore(db_path)
+    sandbox_mode = (mode == "demo") if allow_settings_write is None else (not allow_settings_write)
+    settings_mgr = SettingsManager(
+        sandbox_mode=sandbox_mode,
+        sandbox_dir=settings_sandbox_dir,
+        custom_live_dir=settings_live_dir,
+    )
     app = FastAPI(title="SOC-Agent Analyst Command Center (ORCH01)")
     app.state.store = store
     app.state.mode = mode
     app.state.soar_mock_mode = soar_mock_mode
+    app.state.settings_mgr = settings_mgr
 
     def _ingest_replay_trace(trace: dict[str, Any]) -> dict[str, Any]:
         app.state.mode = "replay"
@@ -944,6 +985,77 @@ def create_orch_app(
         action.setdefault("execution_log", []).append({"approver": req.approver, **rb_res})
         store.save_action(ticket_id, action)
         return {"status": "rolled_back", "result": rb_res, "action": action}
+
+    # --- Infrastructure & Connectors Web Settings Console ---
+
+    @app.get("/settings", response_class=HTMLResponse)
+    def settings_page() -> str:
+        return render_settings_html(settings_mgr.get_full_state())
+
+    @app.get("/api/settings")
+    def get_settings_state() -> dict[str, Any]:
+        return settings_mgr.get_full_state()
+
+    @app.post("/api/settings/connectors")
+    def update_connectors(req: ConnectorsUpdateRequest, request: Request) -> dict[str, Any]:
+        _require_settings_write_access(request)
+        try:
+            return settings_mgr.save_connectors(req)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/settings/assets")
+    def update_assets(req: AssetsUpdateRequest, request: Request) -> dict[str, Any]:
+        _require_settings_write_access(request)
+        try:
+            return settings_mgr.save_assets(req)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/settings/soar-policy")
+    def update_soar_policy(req: SoarPolicyUpdateRequest, request: Request) -> dict[str, Any]:
+        _require_settings_write_access(request)
+        try:
+            return settings_mgr.save_soar_policy(req)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/settings/integrations")
+    def update_integrations(req: IntegrationsUpdateRequest, request: Request) -> dict[str, Any]:
+        _require_settings_write_access(request)
+        try:
+            return settings_mgr.save_integrations(req)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/settings/probe")
+    def probe_service(req: PortProbeRequest, request: Request) -> dict[str, Any]:
+        _require_settings_write_access(request)
+        try:
+            return probe_endpoint(req)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/settings/test-ip")
+    def test_soar_ip(req: PolicyTestIpRequest) -> dict[str, Any]:
+        return settings_mgr.test_ip(req.ip)
+
+    @app.get("/api/settings/export")
+    def export_yaml_bundle() -> dict[str, Any]:
+        return settings_mgr.export_yaml_bundle()
+
+    @app.post("/api/settings/import")
+    def import_yaml_bundle(req: YamlBundleImportRequest, request: Request) -> dict[str, Any]:
+        _require_settings_write_access(request)
+        try:
+            return settings_mgr.import_yaml_bundle(req)
+        except (ValueError, ValidationError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/settings/reset")
+    def reset_settings_defaults(request: Request) -> dict[str, Any]:
+        _require_settings_write_access(request)
+        return settings_mgr.restore_defaults()
 
     return app
 

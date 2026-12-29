@@ -21,9 +21,20 @@ from orch.soar.soar_block import load_soar_policy
 from orch.soar.soar_disable_user import reload_soar_user_policy
 
 
-def prepare_demo_app(db_path: str | Path = ":memory:") -> tuple[Any, list[dict[str, Any]]]:
+def prepare_demo_app(
+    db_path: str | Path = ":memory:",
+    *,
+    allow_settings_write: bool = False,
+    settings_sandbox_dir: str | Path | None = None,
+) -> tuple[Any, list[dict[str, Any]]]:
     """Create a pre-populated offline Demo Command Center FastAPI app (S2, S7, R8)."""
-    app = create_orch_app(db_path=db_path, mode="demo", soar_mock_mode=True)
+    app = create_orch_app(
+        db_path=db_path,
+        mode="demo",
+        soar_mock_mode=True,
+        allow_settings_write=allow_settings_write,
+        settings_sandbox_dir=settings_sandbox_dir,
+    )
     loaded: list[dict[str, Any]] = []
     for payload in build_demo_tickets():
         req = TicketCreateRequest.model_validate(payload)
@@ -126,10 +137,14 @@ def _cmd_demo(args: argparse.Namespace) -> int:
     import uvicorn
 
     db_path = args.db_path or str(PROJECT_ROOT / "logs" / "demo_tickets.db")
-    app, loaded = prepare_demo_app(db_path=db_path)
+    app, loaded = prepare_demo_app(
+        db_path=db_path,
+        allow_settings_write=bool(args.allow_settings_write),
+    )
     url = f"http://{args.host}:{args.port}"
     print(f"[soc-agent demo] Loaded {len(loaded)} offline scenarios: {', '.join(t['ticket_id'] for t in loaded)}")
     print(f"[soc-agent demo] Analyst Command Center running at {url} (100% offline, mock SOAR enabled)")
+    print(f"[soc-agent demo] Settings Console available at {url}/settings ({'LIVE WRITE' if args.allow_settings_write else 'DEMO SANDBOX -> logs/demo_config/'})")
     print("[soc-agent demo] Tip: Use the top-bar Active Analyst switcher to test Tier 3 Dual Approval on srv01.")
 
     if not args.no_browser:
@@ -199,6 +214,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_demo.add_argument("--port", type=int, default=8000, help="Bind port (default: 8000).")
     p_demo.add_argument("--no-browser", action="store_true", help="Do not open a web browser automatically.")
     p_demo.add_argument("--db-path", default=None, help="Optional SQLite DB path for demo tickets.")
+    p_demo.add_argument(
+        "--allow-settings-write",
+        action="store_true",
+        help="Allow Web Settings to write directly to real config/*.yaml & .env instead of logs/demo_config/.",
+    )
     p_demo.set_defaults(func=_cmd_demo)
 
     p_ui = sub.add_parser("ui", help="Launch Analyst Command Center UI (Live or Replay mode).")

@@ -25,13 +25,13 @@ _DEFAULT_ALLOWED_USER_OU = "OU=Users,OU=Lab,DC=soclab,DC=internal"
 
 PROTECTED_ACCOUNTS: frozenset[str] = frozenset(_DEFAULT_PROTECTED_ACCOUNTS)
 ALLOWED_USER_OU: str = _DEFAULT_ALLOWED_USER_OU
-_LOADED_USER_POLICY_KEY: str | None = None
+_LOADED_USER_POLICY_ENV: str | None = None
 _SAFE_SAM_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 
 
 def reload_soar_user_policy(path: str | Path | None = None) -> dict[str, Any]:
     """Reload AD user containment policy from YAML (or SOC_SOAR_POLICY_FILE)."""
-    global PROTECTED_ACCOUNTS, ALLOWED_USER_OU, _LOADED_USER_POLICY_KEY
+    global PROTECTED_ACCOUNTS, ALLOWED_USER_OU, _LOADED_USER_POLICY_ENV
     loaded = load_soar_policy(path)
     raw = loaded.get("raw") or {}
 
@@ -49,7 +49,7 @@ def reload_soar_user_policy(path: str | Path | None = None) -> dict[str, Any]:
     else:
         ALLOWED_USER_OU = _DEFAULT_ALLOWED_USER_OU
 
-    _LOADED_USER_POLICY_KEY = str(Path(path)) if path is not None else os.getenv("SOC_SOAR_POLICY_FILE", "").strip()
+    _LOADED_USER_POLICY_ENV = os.getenv("SOC_SOAR_POLICY_FILE", "").strip()
     return {
         "path": loaded["path"],
         "protected_accounts": PROTECTED_ACCOUNTS,
@@ -59,7 +59,7 @@ def reload_soar_user_policy(path: str | Path | None = None) -> dict[str, Any]:
 
 def _ensure_user_policy_synced() -> None:
     current_env = os.getenv("SOC_SOAR_POLICY_FILE", "").strip()
-    if _LOADED_USER_POLICY_KEY is None or current_env != _LOADED_USER_POLICY_KEY:
+    if _LOADED_USER_POLICY_ENV is None or current_env != _LOADED_USER_POLICY_ENV:
         reload_soar_user_policy()
 
 

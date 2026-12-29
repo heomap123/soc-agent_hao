@@ -104,7 +104,8 @@ DOMAIN_SUFFIXES: list[str] = list(_DEFAULT_DOMAIN_SUFFIXES)
 ASSET_CATALOG: dict[str, dict[str, Any]] = {}
 IP_TO_HOST: dict[str, str] = {}
 OFFLINE_THREAT_INTEL: dict[str, dict[str, Any]] = {}
-_LOADED_ASSETS_KEY: str | None = None
+_LOADED_ASSETS_ENV: str | None = None
+_ACTIVE_ASSETS_PATH: str = str(DEFAULT_ASSETS_PATH)
 
 
 def _resolve_assets_path(path: str | Path | None = None) -> Path:
@@ -178,7 +179,7 @@ def load_assets_config(path: str | Path | None = None) -> dict[str, Any]:
 
 def reload_asset_catalog(path: str | Path | None = None) -> dict[str, Any]:
     """Reload ASSET_CATALOG, IP_TO_HOST, OFFLINE_THREAT_INTEL, and DOMAIN_SUFFIXES in-place."""
-    global _LOADED_ASSETS_KEY
+    global _LOADED_ASSETS_ENV, _ACTIVE_ASSETS_PATH
     cfg = load_assets_config(path)
     DOMAIN_SUFFIXES[:] = list(cfg["domain_suffixes"])
     ASSET_CATALOG.clear()
@@ -190,15 +191,19 @@ def reload_asset_catalog(path: str | Path | None = None) -> dict[str, Any]:
             IP_TO_HOST[str(ip_val).strip().lower()] = host
     OFFLINE_THREAT_INTEL.clear()
     OFFLINE_THREAT_INTEL.update(cfg["threat_intel"])
-    _LOADED_ASSETS_KEY = str(Path(path)) if path is not None else os.getenv("SOC_ASSETS_FILE", "").strip()
+    _LOADED_ASSETS_ENV = os.getenv("SOC_ASSETS_FILE", "").strip()
+    _ACTIVE_ASSETS_PATH = cfg["path"]
     return cfg
+
+
+def get_active_assets_path() -> str:
+    _ensure_assets_synced()
+    return _ACTIVE_ASSETS_PATH
 
 
 def _ensure_assets_synced() -> None:
     current_env = os.getenv("SOC_ASSETS_FILE", "").strip()
-    if _LOADED_ASSETS_KEY is None or (current_env != _LOADED_ASSETS_KEY and _LOADED_ASSETS_KEY == ""):
-        reload_asset_catalog()
-    elif current_env != _LOADED_ASSETS_KEY:
+    if _LOADED_ASSETS_ENV is None or current_env != _LOADED_ASSETS_ENV:
         reload_asset_catalog()
 
 

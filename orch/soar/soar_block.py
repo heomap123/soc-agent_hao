@@ -28,7 +28,8 @@ _DEFAULT_GATEWAY_REGEXES: tuple[str, ...] = (r"^10\.10\.\d{1,3}\.254$",)
 
 PROTECTED_INFRA_IPS: frozenset[str] = frozenset(_DEFAULT_PROTECTED_INFRA_IPS)
 _PROTECTED_GATEWAY_RES: list[re.Pattern[str]] = [re.compile(p) for p in _DEFAULT_GATEWAY_REGEXES]
-_LOADED_SOAR_POLICY_KEY: str | None = None
+_LOADED_SOAR_POLICY_ENV: str | None = None
+_ACTIVE_SOAR_POLICY_PATH: str = str(DEFAULT_SOAR_POLICY_PATH)
 
 
 def _resolve_soar_policy_path(path: str | Path | None = None) -> Path:
@@ -71,17 +72,23 @@ def load_soar_policy(path: str | Path | None = None) -> dict[str, Any]:
 
 def reload_soar_block_policy(path: str | Path | None = None) -> dict[str, Any]:
     """Reload network containment policy in-place from YAML (or SOC_SOAR_POLICY_FILE)."""
-    global PROTECTED_INFRA_IPS, _LOADED_SOAR_POLICY_KEY
+    global PROTECTED_INFRA_IPS, _LOADED_SOAR_POLICY_ENV, _ACTIVE_SOAR_POLICY_PATH
     cfg = load_soar_policy(path)
     PROTECTED_INFRA_IPS = cfg["protected_infra_ips"]
     _PROTECTED_GATEWAY_RES[:] = [re.compile(p) for p in cfg["protected_gateway_regexes"]]
-    _LOADED_SOAR_POLICY_KEY = str(Path(path)) if path is not None else os.getenv("SOC_SOAR_POLICY_FILE", "").strip()
+    _LOADED_SOAR_POLICY_ENV = os.getenv("SOC_SOAR_POLICY_FILE", "").strip()
+    _ACTIVE_SOAR_POLICY_PATH = cfg["path"]
     return cfg
+
+
+def get_active_soar_policy_path() -> str:
+    _ensure_block_policy_synced()
+    return _ACTIVE_SOAR_POLICY_PATH
 
 
 def _ensure_block_policy_synced() -> None:
     current_env = os.getenv("SOC_SOAR_POLICY_FILE", "").strip()
-    if _LOADED_SOAR_POLICY_KEY is None or current_env != _LOADED_SOAR_POLICY_KEY:
+    if _LOADED_SOAR_POLICY_ENV is None or current_env != _LOADED_SOAR_POLICY_ENV:
         reload_soar_block_policy()
 
 

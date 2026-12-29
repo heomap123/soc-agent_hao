@@ -118,9 +118,13 @@ Measured live on an Intel Core i3-1315U mini PC (`2 P-cores + 4 E-cores`, 64 GB 
 
 ---
 
-## Zero-Code Environment Customization
+## Zero-Code Environment Customization (Web Settings UI or YAML)
 
-You do **not** need to modify Python code to connect `soc-agent` to your own lab or enterprise infrastructure:
+You do **not** need to modify Python code to connect `soc-agent` to your own lab or enterprise infrastructure. Click **`⚙ Settings`** in the top bar of the Analyst Command Center (`http://127.0.0.1:8000/settings`) or edit the YAML files directly:
+
+- **Self-Service Web Settings Console (`/settings`):**
+  - **5 Tabs:** `Connectors & Ports` (4 one-click presets + live TCP/HTTP port probing + 1-way masked secrets), `Infrastructure & Assets` (CRUD table + instant hot-reload), `SOAR Guardrails (K4)` (protected IPs/regexes/OU + live K4 IP tester + instant hot-reload), `Extensibility & Bundles` (`config/integrations.yaml` custom port registry + YAML bundle export/import + restore defaults), and `System & Invariants (Read-Only)` (`config_hash` & `prompt_bundle_hash` lock).
+  - **Secure-by-Design:** Settings writes & probes are restricted to localhost (`127.0.0.1` / `::1`) unless a matching `X-Settings-Token` (`SOC_SETTINGS_TOKEN`) is supplied. In `MODE: DEMO`, edits save safely to `logs/demo_config/` without touching your real `config/*.yaml` or `.env`.
 
 1. **Assets, Domain Suffixes & Offline Threat Intel — [`config/assets.yaml`](config/assets.yaml)**
    - Define your `domain_suffixes`, `assets` catalog (`host`, `fqdn`, `ip`, `host_role`, `criticality`, `is_shared_host`), and offline `threat_intel` IOCs.
@@ -128,7 +132,10 @@ You do **not** need to modify Python code to connect `soc-agent` to your own lab
 2. **SOAR Safety Guardrails — [`config/soar_policy.yaml`](config/soar_policy.yaml)**
    - Configure `protected_infra_ips`, `protected_gateway_regexes`, `protected_accounts`, and `allowed_user_ou` for Active Directory containment.
    - Override via `SOC_SOAR_POLICY_FILE=/path/to/soar_policy.yaml`.
-3. **LLM Routing & Connectors — [`.env.example`](.env.example)**
+3. **Extensible Port & Service Registry — [`config/integrations.yaml`](config/integrations.yaml)**
+   - Register additional LLM servers, SIEM connectors, webhooks, or firewalls and probe their reachability directly from `/settings`.
+   - Override via `SOC_INTEGRATIONS_FILE=/path/to/integrations.yaml`.
+4. **LLM Routing & Connectors — [`.env.example`](.env.example)**
    Copy `.env.example` to `.env` (never commit `.env`) and pick one of 3 profiles:
    - **Mode 1 — Offline Mock:** `LLM_MOCK_MODE=true`, `ES_MOCK_MODE=true`, `SOAR_MOCK_MODE=true`
    - **Mode 2 — Cloud / OpenAI-Compatible / Gemini APIs:** `LLM_PROFILE=api` or `LLM_PROFILE=hybrid`
