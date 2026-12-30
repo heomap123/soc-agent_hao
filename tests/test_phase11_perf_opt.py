@@ -611,12 +611,18 @@ def test_phase11c_openai_compat_llama_server_json_schema_no_key_local_and_timing
     monkeypatch.setenv("API_AGENT_PROVIDER", "openai_compat")
     monkeypatch.setenv("API_AGENT_MODEL", "qwen3.6:35b-a3b")
     monkeypatch.setenv("API_AGENT_BASE_URL", "http://127.0.0.1:11435/v1")
-    monkeypatch.delenv("API_AGENT_API_KEY", raising=False)
-    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.setenv("API_AGENT_API_KEY", "")
+    monkeypatch.setenv("OPENAI_API_KEY", "")
 
     schema = build_agent_turn_json_schema()
     log_dir = tmp_path / "llama_logs"
-    with OllamaLLMClient(log_dir=log_dir, transport=httpx.MockTransport(handler)) as client:
+    empty_env = tmp_path / ".env.test"
+    empty_env.write_text("", encoding="utf-8")
+    with OllamaLLMClient(
+        log_dir=log_dir,
+        env_path=empty_env,
+        transport=httpx.MockTransport(handler),
+    ) as client:
         res = client.chat(
             messages=[{"role": "user", "content": "investigate"}],
             temperature=0.3,
