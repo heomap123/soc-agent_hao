@@ -25,6 +25,7 @@ DEFAULT_OLLAMA_URL = "http://127.0.0.1:11434"
 DEFAULT_OPENAI_URL = "https://api.openai.com/v1"
 DEFAULT_GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta"
 VERIFIER_SLOW_PREFILL_WARN_TOKENS = 3500
+DEFAULT_TRUNCATION_RETRIES = 2
 
 logger = logging.getLogger(__name__)
 
@@ -172,6 +173,107 @@ def parse_llm_json(raw_content: Any) -> dict[str, Any]:
     return parsed
 
 
+class LLMOutputTruncatedError(ValueError):
+    """The model hit its output token limit and the JSON it had written so far is not complete."""
+
+    def __init__(self, raw_content: str, prompt_tokens: int, completion_tokens: int) -> None:
+        super().__init__(
+            f"LLM output was cut off after {completion_tokens} tokens before the JSON was complete"
+        )
+        self.raw_content = raw_content
+        self.prompt_tokens = prompt_tokens
+        self.completion_tokens = completion_tokens
+
+
+class LLMContextOverflowError(httpx.HTTPStatusError):
+    """The server refused the request because the prompt is larger than the model's context window."""
+
+    def __init__(self, source: httpx.HTTPStatusError, prompt_tokens: int, num_ctx: int) -> None:
+        super().__init__(
+            f"Prompt of {prompt_tokens} tokens exceeds the {num_ctx}-token context window",
+            request=source.request,
+            response=source.response,
+        )
+        self.prompt_tokens = prompt_tokens
+        self.num_ctx = num_ctx
+
+
+def _as_context_overflow(exc: Exception) -> LLMContextOverflowError | None:
+    """Recognise llama-server's structured "exceed_context_size_error" reply."""
+    if not isinstance(exc, httpx.HTTPStatusError) or exc.response.status_code != 400:
+        return None
+    try:
+        err = exc.response.json().get("error")
+        if isinstance(err, dict) and err.get("type") == "exceed_context_size_error":
+            return LLMContextOverflowError(
+                exc, int(err.get("n_prompt_tokens") or 0), int(err.get("n_ctx") or 0)
+            )
+    except (ValueError, AttributeError, TypeError):
+        pass
+    return None
+
+
+def _parse_or_raise_truncated(
+    raw_content: Any,
+    *,
+    hit_limit: bool,
+    prompt_tokens: int,
+    completion_tokens: int,
+) -> dict[str, Any]:
+    """Parse LLM JSON; report a cut-off answer as such instead of as a generic JSON error."""
+    try:
+        return parse_llm_json(raw_content)
+    except ValueError as exc:
+        if hit_limit:
+            raise LLMOutputTruncatedError(
+                str(raw_content), prompt_tokens, completion_tokens
+            ) from exc
+        raise
+
+
+def salvage_truncated_json(text: str) -> dict[str, Any] | None:
+    """Keep only the list items and fields that were written completely before the cut-off.
+
+    A half-written claim, action or string is dropped, never guessed.
+    """
+    start = text.find("{")
+    if start < 0:
+        return None
+    body = text[start:]
+    stack: list[str] = []
+    in_string = escape = False
+    # (position to cut at, closing brackets needed) at points where top-level data is complete
+    safe: tuple[int, str] | None = None
+    for i, ch in enumerate(body):
+        if in_string:
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch in "{[":
+            stack.append("}" if ch == "{" else "]")
+        elif ch in "}]":
+            if not stack or stack.pop() != ch:
+                return None
+            # Just finished an item of a top-level list, or a whole top-level value
+            if stack == ["}", "]"] or stack == ["}"]:
+                safe = (i + 1, "".join(reversed(stack)))
+        elif ch == "," and stack == ["}"]:
+            safe = (i, "}")
+    if safe is None:
+        return None
+    try:
+        parsed = json.loads(body[: safe[0]] + safe[1])
+    except json.JSONDecodeError:
+        return None
+    return parsed if isinstance(parsed, dict) and parsed else None
+
+
 @dataclass(frozen=True)
 class RouteTarget:
     """Resolved backend target for a single LLM invocation."""
@@ -268,6 +370,9 @@ class OllamaLLMClient:
                 _env_nonempty("OLLAMA_NUM_PREDICT_TRIAGE") or cfg.ollama_num_predict_triage
             ),
         }
+        self.truncation_retries: int = max(
+            0, int(_env_nonempty("LLM_TRUNCATION_RETRIES") or DEFAULT_TRUNCATION_RETRIES)
+        )
         self.config_warnings: list[str] = []
         self._check_same_model_ctx_mismatch()
 
@@ -454,50 +559,13 @@ class OllamaLLMClient:
             route = self.resolve_route(role=role, model=model)
             provider = route.provider
             resolved_model = route.model
-            try:
-                if provider == "ollama":
-                    result, prompt_tokens, completion_tokens = self._call_ollama(
-                        route=route,
-                        messages=msg_list,
-                        temperature=temperature,
-                        json_schema=json_schema,
-                        think=think,
-                        expect_json=expect_json,
-                        num_predict=resolved_num_predict,
-                        num_ctx_used=num_ctx_used,
-                    )
-                elif provider == "openai_compat":
-                    result, prompt_tokens, completion_tokens, timings_info = self._call_openai_compat(
-                        route=route,
-                        messages=msg_list,
-                        temperature=temperature,
-                        json_schema=json_schema,
-                        think=think,
-                        expect_json=expect_json,
-                        num_predict=resolved_num_predict,
-                    )
-                else:
-                    result, prompt_tokens, completion_tokens = self._call_gemini(
-                        route=route,
-                        messages=msg_list,
-                        temperature=temperature,
-                        expect_json=expect_json,
-                        num_predict=resolved_num_predict,
-                    )
-            except (httpx.ReadTimeout, httpx.HTTPStatusError, httpx.HTTPError) as exc:
-                latency_ms = round((time.perf_counter() - start) * 1000.0, 2)
-                http_status: int | None = None
-                err_msg = str(exc)
-                if isinstance(exc, httpx.HTTPStatusError) and exc.response is not None:
-                    http_status = exc.response.status_code
-                    err_msg = exc.response.text or err_msg
+
+            def _log_failed_attempt(**extra: Any) -> None:
                 self._append_log(
                     role=role,
                     model=resolved_model,
                     temperature=temperature,
-                    prompt_tokens=est_prompt_tokens,
-                    completion_tokens=0,
-                    latency_ms=latency_ms,
+                    latency_ms=round((time.perf_counter() - start) * 1000.0, 2),
                     mock_mode=self.mock_mode,
                     llm_profile=self.llm_profile,
                     provider=provider,
@@ -509,12 +577,77 @@ class OllamaLLMClient:
                     params={"think": think, "has_json_schema": json_schema is not None},
                     cache_hit=cache_hit,
                     votes=votes,
+                    estimated_prompt_tokens=est_prompt_tokens,
+                    slow_prefill_warning=slow_prefill_warning,
+                    **extra,
+                )
+
+            retries_left = self.truncation_retries
+            try:
+                while True:
+                    try:
+                        result, prompt_tokens, completion_tokens, timings_info = self._call_provider(
+                            route=route,
+                            messages=msg_list,
+                            temperature=temperature,
+                            json_schema=json_schema,
+                            think=think,
+                            expect_json=expect_json,
+                            num_predict=resolved_num_predict,
+                            num_ctx_used=num_ctx_used,
+                        )
+                        break
+                    except LLMOutputTruncatedError as exc:
+                        # Only answers that used to crash the run reach this branch, so calls that
+                        # already fit the configured limit behave exactly as before.
+                        elapsed = time.perf_counter() - start
+                        _log_failed_attempt(
+                            prompt_tokens=exc.prompt_tokens,
+                            completion_tokens=exc.completion_tokens,
+                            status="truncated",
+                            error_type=type(exc).__name__,
+                            error_message=str(exc),
+                        )
+                        next_limit = self._next_num_predict(
+                            resolved_num_predict, exc.prompt_tokens, num_ctx_used, elapsed
+                        )
+                        if retries_left > 0 and next_limit is not None:
+                            logger.warning(
+                                "%s answer cut off at %d tokens; asking again with a limit of %d.",
+                                role, resolved_num_predict, next_limit,
+                            )
+                            retries_left -= 1
+                            resolved_num_predict = next_limit
+                            start = time.perf_counter()
+                            continue
+                        return self._degraded_result(role=role, exc=exc)
+            except (httpx.ReadTimeout, httpx.HTTPStatusError, httpx.HTTPError) as exc:
+                http_status: int | None = None
+                err_msg = str(exc)
+                if isinstance(exc, httpx.HTTPStatusError) and exc.response is not None:
+                    http_status = exc.response.status_code
+                    err_msg = exc.response.text or err_msg
+                _log_failed_attempt(
+                    prompt_tokens=est_prompt_tokens,
+                    completion_tokens=0,
                     status="error",
                     error_type=type(exc).__name__,
                     http_status=http_status,
                     error_message=err_msg[:300],
-                    estimated_prompt_tokens=est_prompt_tokens,
-                    slow_prefill_warning=slow_prefill_warning,
+                )
+                overflow = _as_context_overflow(exc)
+                if overflow is None:
+                    raise
+                if role.strip().lower() == "verifier":
+                    return self._uncertain_verdict("Cited logs are too large for the verifier model.")
+                raise overflow from exc
+            except json.JSONDecodeError as exc:
+                _log_failed_attempt(
+                    prompt_tokens=est_prompt_tokens,
+                    completion_tokens=0,
+                    status="error",
+                    error_type=type(exc).__name__,
+                    error_message=str(exc)[:300],
                 )
                 raise
 
@@ -543,6 +676,85 @@ class OllamaLLMClient:
             timings=timings_info,
         )
         return result
+
+    def _next_num_predict(
+        self, current: int, prompt_tokens: int, num_ctx: int, elapsed_sec: float
+    ) -> int | None:
+        """Double the output limit if the context window and the HTTP timeout still allow it."""
+        doubled = min(current * 2, num_ctx - prompt_tokens - 64)
+        if doubled <= current:
+            return None
+        if elapsed_sec * (doubled / current) > self.timeout_sec * 0.9:
+            return None
+        return doubled
+
+    @staticmethod
+    def _uncertain_verdict(reason: str) -> dict[str, Any]:
+        return {
+            "label": "uncertain",
+            "confidence_level": "low",
+            "reason": reason,
+            "actual_values": {},
+        }
+
+    def _degraded_result(self, *, role: str, exc: LLMOutputTruncatedError) -> dict[str, Any]:
+        """Last resort once retries are used up: keep complete items, and say that some are missing."""
+        if role.strip().lower() == "verifier":
+            # A partial verdict must never count as evidence; "uncertain" sends it to an analyst.
+            return self._uncertain_verdict("Verifier answer was cut off by the output token limit.")
+        salvaged = salvage_truncated_json(exc.raw_content)
+        if salvaged is None:
+            raise exc
+        logger.warning("%s answer still cut off; continuing with its complete items only.", role)
+        return {**salvaged, "output_truncated": True}
+
+    def _call_provider(
+        self,
+        *,
+        route: RouteTarget,
+        messages: list[dict[str, Any]],
+        temperature: float,
+        json_schema: dict[str, Any] | None,
+        think: bool,
+        expect_json: bool,
+        num_predict: int,
+        num_ctx_used: int,
+    ) -> tuple[dict[str, Any], int, int, dict[str, Any] | None]:
+        """Dispatch one request to the resolved backend."""
+        if route.provider == "ollama":
+            return (
+                *self._call_ollama(
+                    route=route,
+                    messages=messages,
+                    temperature=temperature,
+                    json_schema=json_schema,
+                    think=think,
+                    expect_json=expect_json,
+                    num_predict=num_predict,
+                    num_ctx_used=num_ctx_used,
+                ),
+                None,
+            )
+        if route.provider == "openai_compat":
+            return self._call_openai_compat(
+                route=route,
+                messages=messages,
+                temperature=temperature,
+                json_schema=json_schema,
+                think=think,
+                expect_json=expect_json,
+                num_predict=num_predict,
+            )
+        return (
+            *self._call_gemini(
+                route=route,
+                messages=messages,
+                temperature=temperature,
+                expect_json=expect_json,
+                num_predict=num_predict,
+            ),
+            None,
+        )
 
     def _call_ollama(
         self,
@@ -588,7 +800,12 @@ class OllamaLLMClient:
         data = response.json()
 
         raw_content = data.get("message", {}).get("content", "")
-        parsed = parse_llm_json(raw_content)
+        parsed = _parse_or_raise_truncated(
+            raw_content,
+            hit_limit=data.get("done_reason") == "length",
+            prompt_tokens=int(data.get("prompt_eval_count") or _estimate_tokens(messages)),
+            completion_tokens=int(data.get("eval_count") or num_predict),
+        )
         prompt_tokens = int(data.get("prompt_eval_count") or _estimate_tokens(messages))
         completion_tokens = int(data.get("eval_count") or _estimate_tokens(parsed))
         return parsed, prompt_tokens, completion_tokens
@@ -643,7 +860,13 @@ class OllamaLLMClient:
 
         choices = data.get("choices") or []
         raw_content = choices[0].get("message", {}).get("content", "") if choices else ""
-        parsed = parse_llm_json(raw_content)
+        raw_usage = data.get("usage") or {}
+        parsed = _parse_or_raise_truncated(
+            raw_content,
+            hit_limit=bool(choices) and choices[0].get("finish_reason") == "length",
+            prompt_tokens=int(raw_usage.get("prompt_tokens") or _estimate_tokens(messages)),
+            completion_tokens=int(raw_usage.get("completion_tokens") or num_predict),
+        )
 
         raw_timings = data.get("timings")
         timings_info: dict[str, Any] | None = None
@@ -729,9 +952,14 @@ class OllamaLLMClient:
         candidates = data.get("candidates") or []
         parts = candidates[0].get("content", {}).get("parts", []) if candidates else []
         raw_content = "".join(str(p.get("text", "")) for p in parts if isinstance(p, dict))
-        parsed = parse_llm_json(raw_content)
-
         usage = data.get("usageMetadata") or {}
+        parsed = _parse_or_raise_truncated(
+            raw_content,
+            hit_limit=bool(candidates) and candidates[0].get("finishReason") == "MAX_TOKENS",
+            prompt_tokens=int(usage.get("promptTokenCount") or _estimate_tokens(messages)),
+            completion_tokens=int(usage.get("candidatesTokenCount") or num_predict),
+        )
+
         prompt_tokens = int(usage.get("promptTokenCount") or _estimate_tokens(messages))
         completion_tokens = int(usage.get("candidatesTokenCount") or _estimate_tokens(parsed))
         return parsed, prompt_tokens, completion_tokens

@@ -38,7 +38,7 @@ def prepare_demo_app(
     loaded: list[dict[str, Any]] = []
     for payload in build_demo_tickets():
         req = TicketCreateRequest.model_validate(payload)
-        loaded.append(app.state.store.upsert_ticket(req))
+        loaded.append(app.state.store.upsert_ticket(req, reset_actions=True))
     return app, loaded
 
 
@@ -183,6 +183,97 @@ def _cmd_blind_ui(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_investigate(args: argparse.Namespace) -> int:
+    from agent.llm_client import OllamaLLMClient
+    from collectors.alert_reader import AlertReader
+    from collectors.es_client import InMemoryESClient, create_es_client
+    from orch.investigate import TicketClient, group_incidents, parse_since, run_investigations
+
+    load_dotenv(override=False)
+    try:
+        es = create_es_client(mock_mode=True if args.mock else None)
+        mock_data = isinstance(es, InMemoryESClient)
+        # The offline sample alerts have fixed old dates, so a default window would hide them all.
+        since_text = args.since or (None if mock_data else "60m")
+        since = parse_since(since_text) if since_text else None
+        until = parse_since(args.until) if args.until else None
+        url = None if args.no_push else (args.push or os.getenv("ORCH_API_URL", "").strip() or None)
+        tickets = TicketClient(url) if url and not args.dry_run else None
+    except ValueError as exc:
+        print(f"[soc-agent] {exc}", file=sys.stderr)
+        return 2
+
+    alerts = AlertReader(es).read_alerts(
+        size=args.limit, since_utc=since, until_utc=until, open_only=True
+    )
+    print(
+        f"[soc-agent] {len(alerts)} open alerts from {'SAMPLE DATA' if mock_data else 'live Elasticsearch'}"
+        + (f" since {since:%Y-%m-%d %H:%M} UTC" if since else "")
+    )
+    if len(alerts) >= args.limit:
+        print(f"[soc-agent] WARNING: reached --limit {args.limit}; older alerts in this window were not read.")
+    incidents = group_incidents(alerts, max_alerts=args.max_alerts)
+    for pos, inc in enumerate(incidents):
+        mark = "*" if pos < args.max_incidents else " "
+        print(
+            f" {mark} {inc.incident_id}  alerts={inc.total_alerts} (analyse {len(inc.alerts)})  "
+            f"hosts={','.join(inc.hosts) or '-'}  rules={'; '.join(inc.rules)}"
+        )
+    left_out = len(incidents) - args.max_incidents
+    if left_out > 0:
+        print(f"[soc-agent] Only the {args.max_incidents} marked * are selected; {left_out} left out (--max-incidents).")
+    if args.dry_run or not incidents:
+        return 0
+
+    if tickets is not None:
+        try:
+            tickets.check()  # find out before spending minutes of LLM time
+        except Exception as exc:
+            print(f"[soc-agent] ORCH01 is not reachable at {tickets.base_url}: {exc}", file=sys.stderr)
+            return 2
+    with OllamaLLMClient(mock_mode=True if args.mock else None) as llm:
+        counts = run_investigations(
+            incidents[: args.max_incidents],
+            es_client=es,
+            llm_client=llm,
+            out_dir=args.out_dir,
+            mock_data=mock_data,
+            tickets=tickets,
+            force=args.force,
+        )
+    if tickets is not None:
+        tickets.close()
+    print(f"[soc-agent] done={counts['done']} skipped={counts['skipped']} failed={counts['failed']}")
+    return 1 if counts["failed"] else 0
+
+
+def _cmd_push(args: argparse.Namespace) -> int:
+    from orch.investigate import TicketClient
+
+    load_dotenv(override=False)
+    url = args.to or os.getenv("ORCH_API_URL", "").strip()
+    if not url:
+        print("[soc-agent] No ORCH01 address: use --to or set ORCH_API_URL in .env", file=sys.stderr)
+        return 2
+    try:
+        payload = json.loads(Path(args.file).read_text(encoding="utf-8"))
+        client = TicketClient(url)
+        client.send(payload)
+    except Exception as exc:
+        print(f"[soc-agent] Could not send {args.file}: {exc}", file=sys.stderr)
+        return 1
+    client.close()
+    print(f"[soc-agent] Sent {payload['ticket_id']} to {url}")
+    return 0
+
+
+def _positive_int(text: str) -> int:
+    value = int(text)
+    if value < 1:
+        raise argparse.ArgumentTypeError("must be at least 1")
+    return value
+
+
 def _cmd_eval(args: argparse.Namespace) -> int:
     from eval.harness import main as harness_main
 
@@ -235,6 +326,27 @@ def build_parser() -> argparse.ArgumentParser:
     p_blind.add_argument("--port", type=int, default=8001)
     p_blind.add_argument("--db-path", default=str(PROJECT_ROOT / "logs" / "labeling.db"))
     p_blind.set_defaults(func=_cmd_blind_ui)
+
+    p_inv = sub.add_parser(
+        "investigate", help="Read new SIEM alerts, investigate them and send tickets to ORCH01."
+    )
+    p_inv.add_argument("--since", default=None, help="90m, 6h, 2d or ISO-8601 time (default: 60m).")
+    p_inv.add_argument("--until", default=None, help="End of the window, same formats (default: now).")
+    p_inv.add_argument("--limit", type=_positive_int, default=200, help="Newest alerts to read (default: 200).")
+    p_inv.add_argument("--max-alerts", type=_positive_int, default=8, help="Alerts analysed per incident (default: 8).")
+    p_inv.add_argument("--max-incidents", type=_positive_int, default=3, help="Incidents per run (default: 3).")
+    p_inv.add_argument("--dry-run", action="store_true", help="Only list incidents; no LLM call, nothing sent.")
+    p_inv.add_argument("--push", default=None, help="ORCH01 address (default: ORCH_API_URL from .env).")
+    p_inv.add_argument("--no-push", action="store_true", help="Save tickets locally only.")
+    p_inv.add_argument("--force", action="store_true", help="Investigate incidents already on ORCH01 again.")
+    p_inv.add_argument("--mock", action="store_true", help="Sample alerts and mock LLM (offline).")
+    p_inv.add_argument("--out-dir", default=str(PROJECT_ROOT / "logs" / "investigations"))
+    p_inv.set_defaults(func=_cmd_investigate)
+
+    p_push = sub.add_parser("push", help="Send a saved ticket JSON file to ORCH01 again.")
+    p_push.add_argument("file")
+    p_push.add_argument("--to", default=None, help="ORCH01 address (default: ORCH_API_URL from .env).")
+    p_push.set_defaults(func=_cmd_push)
 
     p_eval = sub.add_parser("eval", help="Run CF1-CF4 evaluation harness (forwards args to eval.harness).")
     p_eval.add_argument("eval_args", nargs=argparse.REMAINDER)

@@ -4,6 +4,8 @@
 > **Môi trường kiểm chứng:** Máy C (`d:/soc-agent/`, Windows, Python 3.14.2, `.venv`) + Mini PC M05 (`79.79.79.77`, ASUS NUC 13 Pro Core i3-1315U 2P+4E, 64 GB DDR4, Ubuntu 26.04 LTS) qua SSH Tunnel.  
 > **Trạng thái phát hành:** `READY FOR LAPTOP B LIVE LAB (LAKE01 + ORCH01)` — tag **`v4.1-m05-opt`**.
 
+> **Cập nhật 2027-01-01 (Phase 12):** đã chạy thật trên LAKE01/ORCH01/NET01/DC01 và sửa 12 lỗi tích hợp; 166 test đạt. Xem [PHASE_12_LIVE_LAB_REPORT.md](implementation-reports/PHASE_12_LIVE_LAB_REPORT.md). Các mục bên dưới mô tả trạng thái trước Phase 12.
+
 ---
 
 ## 1. Trạng thái Kiểm thử & Git Traceability

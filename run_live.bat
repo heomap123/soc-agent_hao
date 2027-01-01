@@ -47,6 +47,7 @@ if /I "%ACTION%"=="ui" goto :run_ui
 if /I "%ACTION%"=="eval" goto :run_eval
 if /I "%ACTION%"=="blind" goto :run_blind
 if /I "%ACTION%"=="doctor" goto :run_doctor
+if /I "%ACTION%"=="investigate" goto :run_investigate
 
 :menu
 echo.
@@ -56,16 +57,18 @@ echo   [2] Run Evaluation Harness CF1-CF4 [--n-runs 1 --stage-wise]
 echo   [3] Blind Labeling Tool UI - http://127.0.0.1:%BLIND_PORT%
 echo   [4] Run Doctor Live Probes [--check-es --check-soar]
 echo   [5] Show SSH Tunnel Reminder ^& Exit
+echo   [6] Investigate new SIEM alerts [last 60 minutes, sends tickets to ORCH_API_URL if set]
 echo   [0] Exit
 echo.
 set "CHOICE="
-set /p "CHOICE=Enter choice [1-5, 0 to exit]: "
+set /p "CHOICE=Enter choice [1-6, 0 to exit]: "
 
 if "%CHOICE%"=="1" goto :run_ui
 if "%CHOICE%"=="2" goto :run_eval
 if "%CHOICE%"=="3" goto :run_blind
 if "%CHOICE%"=="4" goto :run_doctor
 if "%CHOICE%"=="5" goto :show_tunnel
+if "%CHOICE%"=="6" goto :run_investigate
 if "%CHOICE%"=="0" exit /b 0
 echo [WARN] Invalid choice "%CHOICE%".
 goto :menu
@@ -75,6 +78,12 @@ echo.
 echo [INFO] Launching Analyst Command Center UI on http://127.0.0.1:%PORT% ...
 echo [INFO] Respects SOAR_MOCK_MODE from .env. Press Ctrl+C to stop.
 "%SOC_CLI%" ui --host 127.0.0.1 --port %PORT% --mode live --live-soar
+goto :done
+
+:run_investigate
+echo.
+echo [INFO] Investigating alerts from the last 60 minutes ...
+"%SOC_CLI%" investigate --since 60m
 goto :done
 
 :run_eval

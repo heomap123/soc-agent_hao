@@ -160,6 +160,11 @@ soc-agent demo [--port 8000] [--no-browser]
 # Analyst Command Center UI (Live or Replay mode)
 soc-agent ui --mode live --port 8000
 
+# Read new SIEM alerts, investigate them with the LLM, send tickets to the ticket server
+soc-agent investigate --since 60m --dry-run          # only list incidents, no LLM call
+soc-agent investigate --since 60m --push http://10.10.30.20:8000
+soc-agent push logs/investigations/INC-....json --to http://10.10.30.20:8000   # send again
+
 # Blind Labeling Tool UI (annotator agreement & Cohen's kappa on :8001)
 soc-agent blind-ui --port 8001
 

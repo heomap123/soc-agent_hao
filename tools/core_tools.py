@@ -212,9 +212,11 @@ def get_logon_sessions(
         index="winlogbeat-*",
         query={"bool": {"filter": filters}},
         size=min(limit, 50),
-        sort=[{"@timestamp": {"order": "asc"}}],
+        # This tool has no time window, so an ascending query would only ever see the oldest logons.
+        sort=[{"@timestamp": {"order": "desc"}}],
     )
-    return [_format_hit(hit) for hit in resp.get("hits", {}).get("hits", [])]
+    rows = [_format_hit(hit) for hit in resp.get("hits", {}).get("hits", [])]
+    return sorted(rows, key=lambda r: str(get_nested_field(r["source"], "@timestamp") or ""))
 
 
 def get_asset_info(*, name: str) -> dict[str, Any]:

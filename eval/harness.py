@@ -343,6 +343,7 @@ def _run_stage_wise_cf3_cf4(
             seen_log_ids=item["seen_log_ids"],
             alert_metadata=item["alert_metadata"],
             alias_to_real=item["registry"].sandbox.alias_to_real,
+            real_to_index=item["registry"].sandbox.real_to_index,
             settings=cfg,
         )
 
@@ -599,6 +600,11 @@ def run_evaluation_harness(
                                 "verifier_repaired": bool(cf4_rec.get("repaired")),
                             }
                         )
+    except BaseException:
+        # A full evaluation takes hours. Keep what finished, under a name the analysis never reads.
+        if run_records:
+            _write_jsonl(out_dir / "eval_runs.partial.jsonl", run_records)
+        raise
     finally:
         persistent_cache.close()
 

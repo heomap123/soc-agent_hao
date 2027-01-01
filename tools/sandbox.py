@@ -100,16 +100,28 @@ def project_ecs_records(
 def resolve_log_id_aliases(
     claims: list[dict[str, Any] | Claim],
     alias_to_real: dict[str, str],
+    real_to_index: dict[str, str] | None = None,
 ) -> list[Any]:
     """Translate short session aliases (e.g. L01) back to real ES _ids before L1 verification.
 
     Unknown or fabricated IDs (e.g. L99 not in alias_to_real) are left untouched so L1 rejects them.
+
+    With real_to_index, the index name is also filled in from the record that was actually fetched.
+    The log tables shown to the model have no index column, and live names such as
+    ".ds-winlogbeat-8.19.26-2026.12.19-000001" are easily miscopied, which made L1 reject correct
+    claims as "log does not exist". Ids that were never fetched keep whatever the model wrote.
     """
+    index_of = real_to_index or {}
     resolved: list[Any] = []
     for item in claims:
         if isinstance(item, Claim):
             new_ev = [
-                ev.model_copy(update={"log_id": alias_to_real.get(ev.log_id, ev.log_id)})
+                ev.model_copy(
+                    update={
+                        "log_id": (rid := alias_to_real.get(ev.log_id, ev.log_id)),
+                        "index": index_of.get(rid, ev.index),
+                    }
+                )
                 for ev in item.evidence
             ]
             resolved.append(item.model_copy(update={"evidence": new_ev}))
@@ -122,7 +134,10 @@ def resolve_log_id_aliases(
                     if isinstance(ev, dict):
                         ev_copy = dict(ev)
                         lid = str(ev_copy.get("log_id", ""))
-                        ev_copy["log_id"] = alias_to_real.get(lid, lid)
+                        rid = alias_to_real.get(lid, lid)
+                        ev_copy["log_id"] = rid
+                        if rid in index_of:
+                            ev_copy["index"] = index_of[rid]
                         new_ev_dicts.append(ev_copy)
                     else:
                         new_ev_dicts.append(ev)
@@ -570,6 +585,9 @@ class ToolSandbox:
         self.seen_log_ids: set[str] = set()
         self.real_to_alias: dict[str, str] = {}
         self.alias_to_real: dict[str, str] = {}
+        self.real_to_index: dict[str, str] = {}
+        # {real log id: {cell text as shown to the model: full value}}, see agent/context_budget.py
+        self.shortened_cells: dict[str, dict[str, str]] = {}
         self._next_alias_num: int = 1
 
     def register_alias(self, real_id: str) -> str:
@@ -586,6 +604,22 @@ class ToolSandbox:
         self.real_to_alias[rid] = alias
         self.alias_to_real[alias] = rid
         return alias
+
+    def register_index(self, row: dict[str, Any]) -> None:
+        """Remember which index a fetched log came from."""
+        log_id = str(row.get("log_id") or row.get("_id") or "").strip()
+        index = str(row.get("index") or row.get("_index") or "").strip()
+        if log_id and index:
+            self.real_to_index[log_id] = index
+
+    def forget(self, real_ids: set[str]) -> None:
+        """Unregister logs that were fetched but not shown, so a guessed alias cannot pass L1."""
+        for rid in real_ids:
+            self.seen_log_ids.discard(rid)
+            self.real_to_index.pop(rid, None)
+            alias = self.real_to_alias.pop(rid, None)
+            if alias is not None:
+                self.alias_to_real.pop(alias, None)
 
     def validate_call(self, tool_name: str, params: dict[str, Any]) -> BaseModel:
         """Validate tool allow-list, parameter schema/regex, and optional incident scope."""
@@ -641,6 +675,7 @@ class ToolSandbox:
         """Cap rows to max_rows_per_tool, record seen_log_ids + aliases for L1, and apply ECS Field Projection."""
         capped = rows[: self.max_rows_per_tool]
         for row in capped:
+            self.register_index(row)
             log_id = row.get("log_id") or row.get("_id")
             if log_id:
                 self.register_alias(str(log_id))

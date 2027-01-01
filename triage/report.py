@@ -173,6 +173,7 @@ def generate_triage_report(
     seen_log_ids: set[str] | None = None,
     alert_metadata: dict[str, Any] | list[dict[str, Any]] | None = None,
     alias_to_real: dict[str, str] | None = None,
+    real_to_index: dict[str, str] | None = None,
     settings: Settings | None = None,
     model: str | None = None,
     temperature: float | None = None,
@@ -271,7 +272,7 @@ def generate_triage_report(
 
             if verification_pipeline is not None:
                 resolved_claim = (
-                    resolve_log_id_aliases([parsed_claim], alias_to_real)[0]
+                    resolve_log_id_aliases([parsed_claim], alias_to_real, real_to_index)[0]
                     if alias_to_real
                     else parsed_claim
                 )
@@ -323,7 +324,7 @@ def generate_triage_report(
     priority = _normalize_priority(raw_response.get("priority") or raw_response.get("severity"))
     summary = str(raw_response.get("summary") or "Triage completed.")
 
-    return {
+    report: dict[str, Any] = {
         "priority": priority,
         "summary": summary,
         "chains": chains,
@@ -334,3 +335,6 @@ def generate_triage_report(
         "verify_enabled": verify_enabled,
         "report_reverification": report_reverification,
     }
+    if raw_response.get("output_truncated"):
+        report["output_truncated"] = True
+    return report

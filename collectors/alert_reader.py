@@ -157,15 +157,36 @@ class AlertReader:
         *,
         index: str = ALERT_INDEX_PATTERN,
         size: int = 100,
+        since_utc: datetime | None = None,
+        until_utc: datetime | None = None,
+        open_only: bool = False,
     ) -> list[NormalizedAlert]:
+        """Read the newest `size` alerts (optionally in a time window), returned oldest first.
+
+        Sorting newest first in the query matters: once the index holds more than `size` alerts,
+        an ascending query would return the same oldest alerts forever and never the new ones.
+        """
+        bounds: dict[str, str] = {}
+        if since_utc is not None:
+            bounds["gte"] = _parse_timestamp(since_utc).isoformat()
+        if until_utc is not None:
+            bounds["lte"] = _parse_timestamp(until_utc).isoformat()
+
+        bool_query: dict[str, Any] = {}
+        if bounds:
+            bool_query["filter"] = [{"range": {"@timestamp": bounds}}]
+        if open_only:
+            bool_query["must_not"] = [{"term": {"kibana.alert.workflow_status": "closed"}}]
+
         resp = self.es_client.search(
             index=index,
-            query={"match_all": {}},
+            query={"bool": bool_query} if bool_query else {"match_all": {}},
             size=size,
-            sort=[{"@timestamp": {"order": "asc"}}],
+            sort=[{"@timestamp": {"order": "desc"}}],
         )
         hits = resp.get("hits", {}).get("hits", [])
-        return [self.normalize_alert(hit) for hit in hits]
+        alerts = [self.normalize_alert(hit) for hit in hits]
+        return sorted(alerts, key=lambda a: (a.timestamp_utc, a.alert_id))
 
     def get_alert_by_id(
         self,

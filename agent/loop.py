@@ -11,7 +11,18 @@ from typing import Any
 import yaml
 from pydantic import ValidationError
 
-from agent.llm_client import inline_json_schema
+from agent.context_budget import (
+    MAX_SEED_CHARS,
+    MAX_TOOL_CHARS_PER_ROUND,
+    MIN_TOOL_CHARS,
+    ShrunkTable,
+    messages_chars,
+    prompt_char_budget,
+    restore_shortened_values,
+    share_budget,
+    shrink_log_table,
+)
+from agent.llm_client import LLMContextOverflowError, inline_json_schema
 from agent.prompts import (
     AGENT_SYSTEM_PROMPT,
     CF2_SYSTEM_PROMPT,
@@ -45,6 +56,10 @@ from verify.repair import (
 )
 
 DEFAULT_PLAYBOOKS_PATH = PROJECT_ROOT / "config" / "playbooks.yaml"
+CONCLUDE_NOW = (
+    "No more tool calls are possible. Conclude now: return status \"final\" with atomic claims "
+    "based only on the evidence already shown above."
+)
 
 
 def _inlined_claim_schema() -> dict[str, Any]:
@@ -273,12 +288,16 @@ def _build_seed_context_block(
     if not seed_rows:
         return ""
 
+    seen_before = set(tool_registry.sandbox.seen_log_ids)
+    for row in seed_rows:
+        tool_registry.sandbox.register_index(row)
     table = format_logs_compact_table(
         seed_rows,
         tool_registry.sandbox.register_alias,
         fold=True,
         seen_log_ids=tool_registry.sandbox.seen_log_ids,
     )
+    table = _shrink_and_forget(table, MAX_SEED_CHARS, tool_registry, seen_before)
     return "SEED EVIDENCE LOGS (from alerts and strong/medium CandidateLinks):\n" + wrap_untrusted_log(
         table, nonce
     )
@@ -453,6 +472,32 @@ def cluster_claim_indices_by_evidence(claims: list[Claim]) -> list[int]:
     )
 
 
+def _shrink_and_forget(
+    table: str, max_chars: int, tool_registry: ToolRegistry, seen_before: set[str]
+) -> str:
+    """Shrink a log table if needed and forget the logs that are no longer visible in it."""
+    small = shrink_log_table(table, max_chars)
+    box = tool_registry.sandbox
+    shown = _remember_shrunk(small, box)
+    if small.rows_dropped:
+        box.forget(set(box.seen_log_ids) - seen_before - shown)
+    return small.text
+
+
+def _remember_shrunk(small: ShrunkTable, box: Any) -> set[str]:
+    """Record shortened cells under their real log ids; return the real ids still visible."""
+    for alias, cells in small.shortened.items():
+        box.shortened_cells.setdefault(box.alias_to_real.get(alias, alias), {}).update(cells)
+    return {box.alias_to_real[a] for a in small.visible_ids if a in box.alias_to_real}
+
+
+def _resolve_claims(claims: list[Claim], tool_registry: ToolRegistry) -> list[Claim]:
+    """Turn what the model wrote (short aliases, shortened cells) back into the real log references."""
+    box = tool_registry.sandbox
+    resolved = resolve_log_id_aliases(claims, box.alias_to_real, box.real_to_index)
+    return restore_shortened_values(resolved, box.shortened_cells)
+
+
 def _execute_tool_calls(
     tool_calls: list[dict[str, Any]],
     tool_registry: ToolRegistry,
@@ -460,12 +505,17 @@ def _execute_tool_calls(
     round_idx: int,
     *,
     called_tool_hashes: set[str] | None = None,
+    max_chars: int = MAX_TOOL_CHARS_PER_ROUND,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], str, int]:
     """Execute tool calls via ToolRegistry/ToolSandbox with Duplicate Call Guard, Compact Table & K4 logging."""
     trace_entries: list[dict[str, Any]] = []
     k4_violations: list[dict[str, Any]] = []
     wrapped_outputs: list[str] = []
     duplicates_blocked = 0
+    # Log tables are shrunk after the loop, once the size of every result is known:
+    # (position in wrapped_outputs, heading, table, log ids this call added)
+    tables: list[tuple[int, str, str, set[str]]] = []
+    box = tool_registry.sandbox
 
     for call in tool_calls:
         if not isinstance(call, dict):
@@ -504,6 +554,7 @@ def _execute_tool_calls(
                 wrapped_outputs.append(wrap_untrusted_log(dup_payload, nonce))
                 continue
 
+        seen_before = set(box.seen_log_ids)
         try:
             result = tool_registry.execute(tool_name, **params)
             if called_tool_hashes is not None:
@@ -536,9 +587,11 @@ def _execute_tool_calls(
                     fold=True,
                     seen_log_ids=tool_registry.sandbox.seen_log_ids,
                 )
-                wrapped_outputs.append(
-                    wrap_untrusted_log(f"tool={tool_name} rows={result.get('count', 0)}\n{compact}", nonce)
+                heading = f"tool={tool_name} rows={result.get('count', 0)}"
+                tables.append(
+                    (len(wrapped_outputs), heading, compact, set(box.seen_log_ids) - seen_before)
                 )
+                wrapped_outputs.append("")
             else:
                 wrapped_outputs.append(
                     wrap_untrusted_log({"tool": tool_name, "result": result}, nonce)
@@ -568,6 +621,20 @@ def _execute_tool_calls(
                     nonce,
                 )
             )
+
+    limits = share_budget([len(t[2]) for t in tables], max_chars)
+    shown: set[str] = set()
+    hidden: set[str] = set()
+    for (pos, heading, compact, added), limit in zip(tables, limits, strict=True):
+        small = shrink_log_table(compact, limit)
+        kept = _remember_shrunk(small, box)
+        if small.rows_dropped:
+            shown |= kept
+            hidden |= added - kept
+        else:
+            shown |= added
+        wrapped_outputs[pos] = wrap_untrusted_log(f"{heading}\n{small.text}", nonce)
+    box.forget(hidden - shown)
 
     return trace_entries, k4_violations, "\n".join(wrapped_outputs), duplicates_blocked
 
@@ -661,33 +728,60 @@ def run_agent_investigation(
     summary = ""
     status = "inconclusive"
     rounds_used = 0
+    newest_ids: set[str] = set()
 
     agent_schema = build_agent_turn_json_schema() if cfg.ollama_use_gbnf_schema else None
+    final_schema = build_cf2_json_schema() if cfg.ollama_use_gbnf_schema else None
+    char_budget = prompt_char_budget(llm_client, "agent", cfg.ollama_num_ctx_agent)
+    must_conclude = False
 
     for round_idx in range(1, budget + 1):
         rounds_used = round_idx
-        resp = llm_client.chat(
+        if round_idx == budget and round_idx > 1 and not must_conclude:
+            # Without this, a model that keeps querying ends with no findings at all.
+            messages[-1]["content"] += "\n" + CONCLUDE_NOW
+            must_conclude = True
+        request = dict(
             model=resolved_model,
-            messages=list(messages),
             temperature=resolved_temp,
-            json_schema=agent_schema,
+            json_schema=final_schema if must_conclude else agent_schema,
             think=False,
             role="agent",
         )
+        try:
+            resp = llm_client.chat(messages=list(messages), **request)
+        except LLMContextOverflowError as exc:
+            if round_idx == 1:
+                raise
+            # The size estimate was too optimistic for these logs. Drop the newest results, which
+            # have not been analysed yet, and conclude from the evidence that did fit.
+            schema_errors.append({"round": round_idx, "error": "context_overflow", "detail": str(exc)})
+            tool_registry.sandbox.forget(newest_ids)
+            messages[-1]["content"] = "The last tool results were too large to read.\n" + CONCLUDE_NOW
+            must_conclude = True
+            resp = llm_client.chat(messages=list(messages), **{**request, "json_schema": final_schema})
+
+        if resp.pop("output_truncated", False):
+            schema_errors.append({"round": round_idx, "error": "output_truncated"})
 
         raw_tool_calls = resp.get("tool_calls") or []
         if isinstance(raw_tool_calls, list) and raw_tool_calls:
+            assistant_text = json.dumps(resp, ensure_ascii=False)
+            room = char_budget - messages_chars(messages) - len(assistant_text) - 200
+            ids_before = set(tool_registry.sandbox.seen_log_ids)
             entries, violations, wrapped_tool_msg, dup_cnt = _execute_tool_calls(
                 raw_tool_calls,
                 tool_registry,
                 session_nonce,
                 round_idx,
                 called_tool_hashes=called_tool_hashes,
+                max_chars=max(MIN_TOOL_CHARS, min(MAX_TOOL_CHARS_PER_ROUND, room)),
             )
+            newest_ids = set(tool_registry.sandbox.seen_log_ids) - ids_before
             tool_trace.extend(entries)
             k4_violations.extend(violations)
             duplicate_calls_blocked += dup_cnt
-            messages.append({"role": "assistant", "content": json.dumps(resp, ensure_ascii=False)})
+            messages.append({"role": "assistant", "content": assistant_text})
             messages.append(
                 {
                     "role": "user",
@@ -697,11 +791,14 @@ def run_agent_investigation(
                     ),
                 }
             )
+            if char_budget - messages_chars(messages) < MIN_TOOL_CHARS and not must_conclude:
+                messages[-1]["content"] += "\n" + CONCLUDE_NOW
+                must_conclude = True
             continue
 
         parsed_claims, errs = _parse_claims(resp.get("claims", []))
         # Phase 7 B.1: Translate short session aliases (L01, L02, ...) back to real ES _ids before L1
-        claims = resolve_log_id_aliases(parsed_claims, tool_registry.sandbox.alias_to_real)
+        claims = _resolve_claims(parsed_claims, tool_registry)
         schema_errors.extend(errs)
         summary = str(resp.get("summary") or "")
         status = "completed"
@@ -787,14 +884,19 @@ def run_repair_turn(
 
     for round_idx in range(1, budget + 2):
         rounds_used = round_idx
-        resp = llm_client.chat(
-            model=resolved_model,
-            messages=list(messages),
-            temperature=resolved_temp,
-            json_schema=repair_schema,
-            think=False,
-            role="agent",
-        )
+        try:
+            resp = llm_client.chat(
+                model=resolved_model,
+                messages=list(messages),
+                temperature=resolved_temp,
+                json_schema=repair_schema,
+                think=False,
+                role="agent",
+            )
+        except LLMContextOverflowError:
+            break  # claims without a revision stay withdrawn
+
+        resp.pop("output_truncated", None)  # a claim missing from "revisions" is withdrawn below
 
         raw_tool_calls = resp.get("tool_calls") or []
         if isinstance(raw_tool_calls, list) and raw_tool_calls and round_idx <= budget:
@@ -827,14 +929,12 @@ def run_repair_turn(
                 else:
                     try:
                         parsed = Claim.model_validate(raw_claim)
-                        revisions[str(cid)] = resolve_log_id_aliases(
-                            [parsed], tool_registry.sandbox.alias_to_real
-                        )[0]
+                        revisions[str(cid)] = _resolve_claims([parsed], tool_registry)[0]
                     except ValidationError:
                         revisions[str(cid)] = None
         elif isinstance(resp.get("claims"), list):
             parsed, _ = _parse_claims(resp["claims"])
-            resolved = resolve_log_id_aliases(parsed, tool_registry.sandbox.alias_to_real)
+            resolved = _resolve_claims(parsed, tool_registry)
             for c in resolved:
                 revisions[c.claim_id] = c
         break
@@ -885,6 +985,14 @@ def run_cf2_baseline(
 
     compact_logs = format_logs_compact_table(raw_logs, _cf2_alias, fold=True)
     alerts_payload = {"alerts": [a.model_dump(mode="json") for a in alerts]}
+    cf2_room = (
+        prompt_char_budget(llm_client, "agent", cfg.ollama_num_ctx_agent)
+        - len(CF2_SYSTEM_PROMPT)
+        - len(json.dumps(alerts_payload, ensure_ascii=False))
+        - 400
+    )
+    small_logs = shrink_log_table(compact_logs, max(MIN_TOOL_CHARS, cf2_room))
+    compact_logs = small_logs.text
     messages = [
         {"role": "system", "content": CF2_SYSTEM_PROMPT},
         {
@@ -909,7 +1017,15 @@ def run_cf2_baseline(
         role="agent",
     )
     parsed_claims, schema_errors = _parse_claims(resp.get("claims", []))
-    claims = resolve_log_id_aliases(parsed_claims, alias_to_real)
+    if resp.get("output_truncated"):
+        schema_errors.append({"error": "output_truncated"})
+    real_to_index = {
+        str(r["_id"]): str(r["_index"]) for r in raw_logs if r.get("_id") and r.get("_index")
+    }
+    claims = restore_shortened_values(
+        resolve_log_id_aliases(parsed_claims, alias_to_real, real_to_index),
+        {alias_to_real.get(a, a): cells for a, cells in small_logs.shortened.items()},
+    )
     return {
         "config": "CF2",
         "status": "completed",
@@ -976,8 +1092,13 @@ def run_paired_cf3_cf4(
     settings: Settings | None = None,
     max_rounds: int | None = None,
     nonce: str | None = None,
+    include_cf3_report: bool = True,
 ) -> dict[str, Any]:
-    """Paired CF3/CF4 runner: identical Step 3 round-1 output feeds CF3 (unverified) & CF4 (L1/L2+repair)."""
+    """Paired CF3/CF4 runner: identical Step 3 round-1 output feeds CF3 (unverified) & CF4 (L1/L2+repair).
+
+    Evaluation needs both reports. Day-to-day triage only uses CF4, so it can pass
+    include_cf3_report=False to skip one LLM call; cf3["report"] is then None.
+    """
     cfg = settings or load_settings()
     v_pipe = verification_pipeline or VerificationPipeline(
         es_client,
@@ -1001,12 +1122,16 @@ def run_paired_cf3_cf4(
     # ---------------- CF3 BRANCH (Unverified round-1 output) ----------------
     cf3_links = [l.model_copy(update={"verification": "supported"}) for l in candidate_links]
     cf3_chains = build_attack_chains(alerts, cf3_links)
-    cf3_report = generate_triage_report(
-        cf3_chains,
-        round1_claims,
-        llm_client,
-        verify_enabled=False,
-        settings=cfg,
+    cf3_report = (
+        generate_triage_report(
+            cf3_chains,
+            round1_claims,
+            llm_client,
+            verify_enabled=False,
+            settings=cfg,
+        )
+        if include_cf3_report
+        else None
     )
 
     # ---------------- CF4 BRANCH (L1/L2 Verification + Single-Pass Repair) ----------------
@@ -1119,6 +1244,7 @@ def run_paired_cf3_cf4(
         seen_log_ids=seen_log_ids,
         alert_metadata=alert_metadata,
         alias_to_real=tool_registry.sandbox.alias_to_real,
+        real_to_index=tool_registry.sandbox.real_to_index,
         settings=cfg,
     )
 

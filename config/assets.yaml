@@ -47,8 +47,26 @@ assets:
     fqdn: net01.lab.local
     host_role: router_firewall
     criticality: high
-    ip: 10.10.30.1
-    os: Linux
+    ip: 10.10.30.254
+    os: Ubuntu Server
+    is_shared_host: true
+
+  lake01:
+    host: lake01
+    fqdn: lake01.soclab.internal
+    host_role: siem_server
+    criticality: critical
+    ip: 10.10.30.10
+    os: Ubuntu Server
+    is_shared_host: true
+
+  orch01:
+    host: orch01
+    fqdn: orch01.soclab.internal
+    host_role: soar_server
+    criticality: critical
+    ip: 10.10.30.20
+    os: Ubuntu Server
     is_shared_host: true
 
   atk01:

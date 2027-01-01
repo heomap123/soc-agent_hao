@@ -1,2 +1,2 @@
-# Runs on Linux: CRLF would break the shebang.
-deploy/net01/soar-block text eol=lf
+# Run on Linux: CRLF would break the shebang.
+deploy/** text eol=lf

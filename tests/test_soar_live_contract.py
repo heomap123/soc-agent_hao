@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -244,3 +246,18 @@ def test_ad_script_fails_when_account_state_does_not_change(tmp_path: Path) -> N
 
 def test_ps_literal_quoting_cannot_be_closed_by_policy_values() -> None:
     assert soar_disable_user._ps_single_quoted("OU=O'Brien\u2019s") == "'OU=O''Brien\u2019\u2019s'"
+
+
+def test_net01_setup_expects_the_soar_block_version_in_this_repo() -> None:
+    setup = (PROJECT_ROOT / "deploy" / "net01" / "setup-net01-soar.sh").read_text(encoding="utf-8")
+    digest = hashlib.sha256(SCRIPT.read_bytes().replace(b"\r\n", b"\n")).hexdigest()
+    assert f"SHA={digest}" in setup
+
+
+def test_deploy_scripts_contain_no_keys_or_passwords() -> None:
+    for path in (PROJECT_ROOT / "deploy").rglob("*"):
+        if path.is_file():
+            text = path.read_text(encoding="utf-8")
+            assert "PRIVATE KEY" not in text, path
+            assert not re.search(r"AAAAC3NzaC1lZDI1NTE5AAAA\w", text), path
+            assert not re.search(r"^DC01_WINRM_PASSWORD=.", text, re.MULTILINE), path

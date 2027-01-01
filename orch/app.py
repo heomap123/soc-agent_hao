@@ -15,6 +15,7 @@ import html
 import json
 import os
 import sqlite3
+import threading
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -131,6 +132,7 @@ _DASHBOARD_HTML = _JINJA_ENV.from_string(
   .btn-demo { background: var(--cyan); color: #fff; }
   .btn-demo:hover { background: #0e7490; }
   .btn-switch { background: #334155; color: #f8fafc; }
+  button:disabled { opacity: 0.4; cursor: not-allowed; }
   .approve { background: var(--green); color: #fff; margin-right: 6px; }
   .approve:hover { background: #15803d; }
   .rollback { background: var(--red); color: #fff; }
@@ -307,8 +309,8 @@ _DASHBOARD_HTML = _JINJA_ENV.from_string(
             </td>
             <td>{{ a.approvers | join(', ') or '-' }}</td>
             <td>
-              <button type="button" class="approve" data-ticket="{{ selected.ticket_id }}" data-action="{{ a.action_id }}" onclick="approveAction(this)">Approve &amp; Execute</button>
-              <button type="button" class="rollback" data-ticket="{{ selected.ticket_id }}" data-action="{{ a.action_id }}" onclick="rollbackAction(this)">Rollback</button>
+              <button type="button" class="approve" data-ticket="{{ selected.ticket_id }}" data-action="{{ a.action_id }}" onclick="approveAction(this)"{% if a.status == 'executed' %} disabled title="Already executed"{% endif %}>Approve &amp; Execute</button>
+              <button type="button" class="rollback" data-ticket="{{ selected.ticket_id }}" data-action="{{ a.action_id }}" onclick="rollbackAction(this)"{% if a.status not in ['executed', 'execution_failed'] %} disabled title="Nothing to roll back"{% endif %}>Rollback</button>
             </td>
           </tr>
         {% endfor %}
@@ -387,7 +389,8 @@ async function approveAction(btn) {
   });
   const data = await resp.json().catch(() => ({}));
   if (!resp.ok) {
-    showBanner('K4 Guardrail Blocked (' + resp.status + '): ' + (data.detail || 'Policy violation'), true);
+    const title = resp.status === 502 ? 'Execution Failed' : 'K4 Guardrail Blocked';
+    showBanner(title + ' (' + resp.status + '): ' + (data.detail || 'Policy violation'), true);
     return;
   }
   window.location.reload();
@@ -631,6 +634,8 @@ def _action_status_meta(action: dict[str, Any]) -> tuple[str, str]:
         return ("Rolled Back", "status-rolled")
     if status == "awaiting_second_approval":
         return (f"{n_app}/2 Approvals Needed", "status-awaiting")
+    if status == "execution_failed":
+        return ("Execution Failed - Check & Rollback", "status-awaiting")
     if dual:
         return ("0/2 Approvals Needed", "status-pending")
     return ("Pending Analyst", "status-pending")
@@ -644,6 +649,15 @@ def _requires_dual_approval(action: dict[str, Any]) -> bool:
     target = str(action.get("target", ""))
     asset = lookup_asset(target)
     return asset.get("criticality") in {"critical", "high"} or bool(asset.get("is_shared_host"))
+
+
+def _action_has_history(action: dict[str, Any]) -> bool:
+    """True once any analyst has approved, run or rolled back this action."""
+    return bool(
+        action.get("approvers")
+        or action.get("execution_log")
+        or action.get("status", "pending_analyst") != "pending_analyst"
+    )
 
 
 class TicketStore:
@@ -679,7 +693,15 @@ class TicketStore:
                 """
             )
 
-    def upsert_ticket(self, req: TicketCreateRequest) -> dict[str, Any]:
+    def upsert_ticket(
+        self, req: TicketCreateRequest, *, reset_actions: bool = False
+    ) -> dict[str, Any]:
+        """Create or refresh a ticket without losing its approval history.
+
+        Sending the same ticket again (for example after re-running the investigation) keeps every
+        action an analyst has already touched. If a new proposal reuses such an action's id for
+        something else, it is stored under a new id. Demo reloads pass reset_actions=True.
+        """
         verified_count = sum(
             1 for r in req.verification_diff if str(r.get("cf4_label", "")) == "supported"
         )
@@ -704,8 +726,31 @@ class TicketStore:
                 "INSERT OR REPLACE INTO tickets (ticket_id, priority, payload_json, created_at) VALUES (?, ?, ?, ?)",
                 (req.ticket_id, req.priority, json.dumps(ticket_data, ensure_ascii=False), now),
             )
+            if reset_actions:
+                self._conn.execute("DELETE FROM actions WHERE ticket_id = ?", (req.ticket_id,))
+            stored: dict[str, dict[str, Any]] = {
+                a["action_id"]: a
+                for a in (
+                    json.loads(r[0])
+                    for r in self._conn.execute(
+                        "SELECT payload_json FROM actions WHERE ticket_id = ?", (req.ticket_id,)
+                    )
+                )
+            }
+            written: set[str] = set()
             for act in req.proposed_actions:
-                aid = str(act.get("action_id", "ACT-001"))
+                same = (str(act.get("type")), str(act.get("target")))
+                if any(
+                    _action_has_history(old) and (str(old.get("type")), str(old.get("target"))) == same
+                    for old in stored.values()
+                ):
+                    continue
+                base_id = aid = str(act.get("action_id") or "ACT-001")
+                suffix = 2
+                while aid in written or (aid in stored and _action_has_history(stored[aid])):
+                    aid = f"{base_id}-{suffix}"
+                    suffix += 1
+                written.add(aid)
                 stored_act = {
                     **act,
                     "action_id": aid,
@@ -783,6 +828,8 @@ def _decorate_ticket_for_view(ticket: dict[str, Any]) -> tuple[dict[str, Any], l
             detail_obj = entry.get("details")
             if isinstance(detail_obj, dict) and detail_obj.get("message"):
                 detail = str(detail_obj["message"])
+            elif isinstance(detail_obj, dict) and detail_obj.get("stdout"):
+                detail = f"[LIVE] {detail_obj['stdout']}"
             else:
                 detail = str(entry.get("detail") or entry.get("status") or "")
             approver_note = f" by {entry['approver']}" if entry.get("approver") else ""
@@ -822,6 +869,9 @@ def create_orch_app(
     app.state.mode = mode
     app.state.soar_mock_mode = soar_mock_mode
     app.state.settings_mgr = settings_mgr
+    # Approve and rollback are read-check-run-save sequences; serialize them so that two
+    # simultaneous clicks cannot run the same action twice.
+    action_lock = threading.Lock()
 
     def _ingest_replay_trace(trace: dict[str, Any]) -> dict[str, Any]:
         app.state.mode = "replay"
@@ -889,7 +939,7 @@ def create_orch_app(
         loaded_tickets: list[dict[str, Any]] = []
         for payload in build_demo_tickets():
             req = TicketCreateRequest.model_validate(payload)
-            loaded_tickets.append(store.upsert_ticket(req))
+            loaded_tickets.append(store.upsert_ticket(req, reset_actions=True))
         return {
             "mode": app.state.mode,
             "loaded": len(loaded_tickets),
@@ -918,9 +968,15 @@ def create_orch_app(
 
     @app.post("/api/tickets/{ticket_id}/actions/{action_id}/approve")
     def approve_action(ticket_id: str, action_id: str, req: ApprovalRequest) -> dict[str, Any]:
+        with action_lock:
+            return _approve_action(ticket_id, action_id, req)
+
+    def _approve_action(ticket_id: str, action_id: str, req: ApprovalRequest) -> dict[str, Any]:
         action = store.get_action(ticket_id, action_id)
         if not action:
             raise HTTPException(status_code=404, detail="Action not found")
+        if action.get("status") == "executed":
+            raise HTTPException(status_code=409, detail="Action is already executed; roll it back first")
 
         approver = req.approver.strip()
         if not approver:
@@ -959,6 +1015,11 @@ def create_orch_app(
             )
         except SOARPolicyError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except Exception as exc:
+            # The remote side may have changed before the error, so keep the approvers on record
+            # and leave Rollback available.
+            _record_failure(ticket_id, action, "execution_failed", ", ".join(approvers), exc)
+            raise HTTPException(status_code=502, detail=f"Execution failed: {exc}") from exc
 
         action["status"] = "executed"
         action.setdefault("execution_log", []).append({"approver": ", ".join(approvers), **exec_res})
@@ -967,9 +1028,32 @@ def create_orch_app(
 
     @app.post("/api/tickets/{ticket_id}/actions/{action_id}/rollback")
     def rollback_action(ticket_id: str, action_id: str, req: ApprovalRequest) -> dict[str, Any]:
+        with action_lock:
+            return _rollback_action(ticket_id, action_id, req)
+
+    def _record_failure(
+        ticket_id: str, action: dict[str, Any], status: str, who: str, exc: Exception
+    ) -> None:
+        action["status"] = "execution_failed" if status == "execution_failed" else action["status"]
+        action.setdefault("execution_log", []).append(
+            {
+                "action": action["type"],
+                "status": status,
+                "approver": who,
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+                "detail": f"{type(exc).__name__}: {exc}"[:500],
+            }
+        )
+        store.save_action(ticket_id, action)
+
+    def _rollback_action(ticket_id: str, action_id: str, req: ApprovalRequest) -> dict[str, Any]:
         action = store.get_action(ticket_id, action_id)
         if not action:
             raise HTTPException(status_code=404, detail="Action not found")
+        # Rolling back something SOAR never did would, for example, re-enable an account that an
+        # administrator had disabled on purpose.
+        if action.get("status") not in {"executed", "execution_failed"}:
+            raise HTTPException(status_code=409, detail="Action has not been executed; nothing to roll back")
 
         try:
             rb_res = rollback_soar_action(
@@ -980,8 +1064,12 @@ def create_orch_app(
             )
         except SOARPolicyError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except Exception as exc:
+            _record_failure(ticket_id, action, "rollback_failed", req.approver, exc)
+            raise HTTPException(status_code=502, detail=f"Rollback failed: {exc}") from exc
 
         action["status"] = "rolled_back"
+        action["approvers"] = []  # running it again needs fresh approvals (the log keeps the old ones)
         action.setdefault("execution_log", []).append({"approver": req.approver, **rb_res})
         store.save_action(ticket_id, action)
         return {"status": "rolled_back", "result": rb_res, "action": action}

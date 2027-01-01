@@ -17,6 +17,30 @@ from orch.soar.soar_disable_user import (
 )
 
 
+class SOAROrchestrator:
+    """Object form of the dispatcher, used by `smoke_live_check.py --check-soar` and `doctor --check-soar`."""
+
+    def __init__(self, mock_mode: bool | None = None) -> None:
+        self.mock_mode = mock_mode
+
+    def execute_action(self, action: dict[str, Any]) -> dict[str, Any]:
+        """Run one action; a target refused by the safety policy comes back as status="blocked"."""
+        try:
+            return execute_soar_action(
+                str(action.get("type", "")),
+                str(action.get("target", "")),
+                user_dn=action.get("user_dn"),
+                mock_mode=self.mock_mode,
+            )
+        except SOARPolicyError as exc:
+            return {
+                "action": action.get("type"),
+                "target": action.get("target"),
+                "status": "blocked",
+                "reason": str(exc),
+            }
+
+
 def execute_soar_action(
     action_type: str,
     target: str,
