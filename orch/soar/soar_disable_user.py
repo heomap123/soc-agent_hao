@@ -133,6 +133,39 @@ def _run_winrm_powershell(ps_script: str) -> dict[str, Any]:
     }
 
 
+def _ps_single_quoted(value: str) -> str:
+    """Quote a value as a PowerShell single-quoted literal (curly quotes also end a literal there)."""
+    return "'" + re.sub("(['\u2018\u2019\u201a\u201b])", r"\1\1", value) + "'"
+
+
+def _build_set_user_enabled_script(norm_user: str, *, enabled: bool) -> str:
+    """Build the DC01 script: resolve user, re-check name and OU on the live object, change, then verify.
+
+    Get-ADUser does not accept -Identity together with -SearchBase, so the OU scope is enforced on
+    the returned DistinguishedName. The SamAccountName check stops a GUID/SID passed as the username
+    from resolving to an account that the protected-account list would otherwise have blocked.
+    """
+    action_cmd = "Enable-ADAccount" if enabled else "Disable-ADAccount"
+    wanted = "$true" if enabled else "$false"
+    return "\n".join(
+        [
+            "$ErrorActionPreference = 'Stop'",
+            "$ProgressPreference = 'SilentlyContinue'",
+            "Import-Module ActiveDirectory",
+            f"$name = {_ps_single_quoted(norm_user)}",
+            f"$ouSuffix = {_ps_single_quoted(',' + ALLOWED_USER_OU)}",
+            "$u = Get-ADUser -Identity $name",
+            "if ($u.SamAccountName -ne $name) { throw 'DENIED: identity does not match SamAccountName' }",
+            "if (-not $u.DistinguishedName.EndsWith($ouSuffix, [StringComparison]::OrdinalIgnoreCase)) "
+            "{ throw 'DENIED: user is outside the allowed OU' }",
+            f"{action_cmd} -Identity $u.DistinguishedName -Confirm:$false",
+            "$after = Get-ADUser -Identity $u.DistinguishedName",
+            f"if ($after.Enabled -ne {wanted}) {{ throw 'VERIFY FAILED: account state did not change' }}",
+            "Write-Output ('OK:' + $after.SamAccountName + ':Enabled=' + $after.Enabled)",
+        ]
+    )
+
+
 def execute_disable_user(
     username: str,
     *,
@@ -149,11 +182,7 @@ def execute_disable_user(
             "cert": "dc01-winrm.pem",
         }
     else:
-        ps = (
-            f"$u = Get-ADUser -Identity '{norm_user}' -SearchBase '{ALLOWED_USER_OU}' -ErrorAction Stop; "
-            f"Disable-ADAccount -Identity $u -Confirm:$false"
-        )
-        details = _run_winrm_powershell(ps)
+        details = _run_winrm_powershell(_build_set_user_enabled_script(norm_user, enabled=False))
 
     return {
         "action": "disable_user",
@@ -182,11 +211,7 @@ def rollback_disable_user(
             "cert": "dc01-winrm.pem",
         }
     else:
-        ps = (
-            f"$u = Get-ADUser -Identity '{norm_user}' -SearchBase '{ALLOWED_USER_OU}' -ErrorAction Stop; "
-            f"Enable-ADAccount -Identity $u -Confirm:$false"
-        )
-        details = _run_winrm_powershell(ps)
+        details = _run_winrm_powershell(_build_set_user_enabled_script(norm_user, enabled=True))
 
     return {
         "action": "rollback_disable_user",

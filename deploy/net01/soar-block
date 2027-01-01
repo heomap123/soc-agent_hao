@@ -1,0 +1,69 @@
+#!/bin/bash
+# /usr/local/sbin/soar-block - SOAR containment on NET01 (lab guide, Appendix A.8).
+#
+# Called by orch/soar/soar_block.py over SSH through this forced command:
+#   command="sudo /usr/local/sbin/soar-block $SSH_ORIGINAL_COMMAND",no-pty,no-port-forwarding ssh-ed25519 ...
+#
+# Usage:
+#   soar-block block-ip|isolate-host <ip> [ttl]      ttl: 30s, 15m, 1h (default 1h)
+#   soar-block unblock-ip|unisolate-host <ip>
+#   soar-block <ip> [ttl]                            old form from the lab guide
+#
+# block-ip and isolate-host share the nft set "blocked", so undoing one also undoes the other.
+set -euo pipefail
+
+readonly FAMILY=inet TABLE=filter SET=blocked
+
+die() { echo "ERROR: $*" >&2; exit 1; }
+audit() { logger -t soar "$* by ${SUDO_USER:-unknown}" || true; }
+
+# The Python client sends "soar-block <action> <ip>", so the command name arrives as an argument.
+if [[ "${1:-}" == "soar-block" ]]; then shift; fi
+
+case "${1:-}" in
+  block-ip|isolate-host|unblock-ip|unisolate-host) action="$1"; shift ;;
+  [0-9]*) action="block-ip" ;;
+  *) die "lenh khong hop le" ;;
+esac
+
+ip="${1:-}"
+ttl="${2:-1h}"
+
+# No leading zeros: a resolver may read them as octal (10.10.10.012 -> 10.10.10.10).
+octet='(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])'
+[[ "$ip" =~ ^10\.10\.(10|20|30|40)\.${octet}$ ]] || die "ip khong hop le"
+
+case "$ip" in   # never touch infrastructure
+  10.10.10.10|10.10.30.1|10.10.30.2|10.10.30.10|10.10.30.20|10.10.*.254) die "ip duoc bao ve: $ip" ;;
+esac
+
+nft list set "$FAMILY" "$TABLE" "$SET" >/dev/null || die "khong doc duoc tap $SET"
+
+present() { nft get element "$FAMILY" "$TABLE" "$SET" "{ $ip }" >/dev/null 2>&1; }
+
+case "$action" in
+  block-ip|isolate-host)
+    (( $# <= 2 )) || die "thua tham so"
+    [[ "$ttl" =~ ^[1-9][0-9]{0,3}[smh]$ ]] || die "ttl khong hop le"
+    # Re-adding an element keeps its old timeout, so replace it. One nft batch is atomic.
+    {
+      if present; then echo "delete element $FAMILY $TABLE $SET { $ip }"; fi
+      echo "add element $FAMILY $TABLE $SET { $ip timeout $ttl }"
+    } | nft -f -
+    present || die "da them nhung khong thay $ip trong tap $SET"
+    audit "BLOCK action=$action ip=$ip ttl=$ttl"
+    echo "OK $action $ip ttl=$ttl"
+    ;;
+  unblock-ip|unisolate-host)
+    (( $# == 1 )) || die "thua tham so"
+    if present; then
+      nft delete element "$FAMILY" "$TABLE" "$SET" "{ $ip }"
+      if present; then die "van con $ip trong tap $SET"; fi
+      audit "UNBLOCK action=$action ip=$ip"
+      echo "OK $action $ip"
+    else
+      audit "UNBLOCK action=$action ip=$ip result=not-present"
+      echo "OK $action $ip (khong con trong tap)"
+    fi
+    ;;
+esac
